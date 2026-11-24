@@ -750,13 +750,16 @@ class A3CRules2378OracleNoSplitEncoders(nn.Module):
         critic_ch = self._critic_branch_channels()
 
         # Decoder restores from the actor/oracle branch features (actor_ch channels, 4x4).
-        self.decoder = DecoderRules234(num_inputs, use_rmsnorm=False, latent_dim=actor_ch)
+        self.decoder = self._build_oracle_decoder(num_inputs, actor_ch)
 
         num_outputs = action_space.n
         self.actor_linear = nn.Linear(actor_ch * 16, num_outputs)
         self.critic_linear = nn.Linear(critic_ch * 16, 1)
         self._init_heads()
         self.train()
+
+    def _build_oracle_decoder(self, num_inputs, actor_ch):
+        return DecoderRules234(num_inputs, use_rmsnorm=False, latent_dim=actor_ch)
 
     # --- dim hooks: _SplitEncodersMixin overrides these to 64 (its conv output width) ---
     def _actor_branch_channels(self):
@@ -1002,6 +1005,21 @@ class A3CRules2378OracleSplitEncodersSharedDiffIntrinsicCritic(_SharedFeatureDif
 
 
 # --- No-split variants (heads read shared/diff/concat directly; no per-branch conv). ---
+class A3CRules2378NoOracleNoSplitShared(A3CRules2378OracleNoSplitEncoders):
+    """Shared-only actor and external critic, without an oracle decoder."""
+    def _build_oracle_decoder(self, num_inputs, actor_ch):
+        return None
+
+    def _oracle_output(self, actor_feat):
+        return None
+
+
+class A3CRules2378NoOracleNoSplitSharedDiff(
+        _SharedFeatureDiffMixin, A3CRules2378NoOracleNoSplitShared):
+    """Direct external critic with the existing temporal-feature routing."""
+    pass
+
+
 class A3CRules2378OracleNoSplitSharedDiff(_SharedFeatureDiffMixin, A3CRules2378OracleNoSplitEncoders):
     """No-split oracle model with diff/concat input routing. With actor_input_mode=concat /
     critic_input_mode=concat this is the no-split + concat topology (heads read the 128-ch

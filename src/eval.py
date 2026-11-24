@@ -97,6 +97,8 @@ def parse_args():
     args.max_episode_length = cli.max_episode_length
     args.input_normalization_class = cfg.get('DEFAULT', 'input_normalization_class', fallback='NormalizedEnv')
     args.model_type = cfg.get('DEFAULT', 'model_type', fallback='Hierarchial')
+    args.actor_input_mode = cfg.get('DEFAULT', 'actor_input_mode', fallback='concat')
+    args.critic_input_mode = cfg.get('DEFAULT', 'critic_input_mode', fallback='shared')
     args.env_config = cfg.get('DEFAULT', 'env_config', fallback='configs/envs_config.json')
     args.normalization_alpha = cfg.getfloat('DEFAULT', 'normalization_alpha', fallback=0.9999)
     args.monitor_s = False
@@ -184,6 +186,7 @@ def run_evaluation(net, env, args):
         model_module.A3CRules2378OracleSplitEncodersIntrinsicCritic,
         model_module.A3CRules2378OracleNoSplitEncoders,
     )
+    two_level_type = getattr(model_module, 'A3CRules2378OracleTwoLevel', None)
     
     all_episodes_data = []
     
@@ -201,9 +204,12 @@ def run_evaluation(net, env, args):
         Q11s = []  # Level 1 logits
         Q22s = []  # Level 2 logits
         aas = []  # Actions taken
+        oos = []
         rewards = []  # Rewards received
         Vs = []  # Level 1 values
         Vs2 = []  # Level 2 values
+        Vs_intrinsic = []
+        Vs_intrinsic2 = []
         x_restoreds = []  # Oracle decoder outputs
         
         reward_sum = 0
@@ -227,8 +233,21 @@ def run_evaluation(net, env, args):
             V2 = None
             a2_logits = None
             x_restored = None
-            if isinstance(net, oracle_types):
+            option_index = None
+            V_intrinsic = None
+            V_intrinsic2 = None
+            if two_level_type is not None and isinstance(net, two_level_type):
+                V2 = model_output[6]
+                a2_logits = model_output[7]
+                option_index = model_output[8]
+                V_intrinsic = model_output[5]
+                V_intrinsic2 = model_output[9]
+            elif isinstance(net, oracle_types):
                 x_restored = model_output[4]
+                if isinstance(net, (model_module.A3CRules2378OracleIntrinsicCritic,
+                                    model_module.A3CRules2378OracleFCIntrinsicCritic,
+                                    model_module._IntrinsicCriticMixin)):
+                    V_intrinsic = model_output[5]
             else:
                 # Default: treat non-oracle models as hierarchical-style outputs.
                 V2 = model_output[6]
@@ -246,10 +265,16 @@ def run_evaluation(net, env, args):
             if a2_logits is not None:
                 Q22s.append(a2_logits.cpu().numpy()[0])  
             aas.append([action])  # Action taken
+            if option_index is not None:
+                oos.append([int(option_index.detach().view(-1)[0].item())])
             Vs.append(V1.cpu().numpy()[0])  # Level 1 value
 # Level 2 logits (16-dim)
             if V2 is not None:
                 Vs2.append(V2.cpu().numpy()[0])  # Level 2 value
+            if V_intrinsic is not None:
+                Vs_intrinsic.append(V_intrinsic.cpu().numpy()[0])
+            if V_intrinsic2 is not None:
+                Vs_intrinsic2.append(V_intrinsic2.cpu().numpy()[0])
             if x_restored is not None:
                 x_restoreds.append(x_restored.cpu().numpy()[0])
             
@@ -282,6 +307,12 @@ def run_evaluation(net, env, args):
         }
         if len(Q22s) > 0:
             episode_data['Q22s'] = np.array(Q22s)
+        if oos:
+            episode_data['oos'] = np.array(oos)
+        if Vs_intrinsic:
+            episode_data['Vs_intrinsic'] = np.array(Vs_intrinsic)
+        if Vs_intrinsic2:
+            episode_data['Vs_intrinsic2'] = np.array(Vs_intrinsic2)
         if len(Vs2) > 0:
             episode_data['Vs2'] = np.array(Vs2)
         if len(x_restoreds) > 0:

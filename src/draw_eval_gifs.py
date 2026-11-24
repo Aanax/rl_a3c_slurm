@@ -53,6 +53,341 @@ except ImportError:
     paramiko = None
 
 
+DEFAULT_ACTION_PANELS = ['logits2', 'logits1', 'action']
+MAX_ACTION_PANELS = 4
+
+PONG_ACTIONS = ["noop", "fire", "right", "left", "rightfire", "leftfire"]
+PACMAN_ACTIONS = [
+    "noop", "up", "right", "left", "down",
+    "upright", "upleft", "downright", "downleft",
+]
+ACTION_LEGENDS = {
+    'pong': PONG_ACTIONS,
+    'pacman': PACMAN_ACTIONS,
+}
+
+# Aliases -> canonical panel keys
+PANEL_ALIASES = {
+    'beta2': 'beta2',
+    'option': 'option2',
+    'option2': 'option2',
+    'option2_played': 'option2',
+    'action': 'action',
+    'action_chosen': 'action',
+    'logits1': 'logits1',
+    'logits2': 'logits2',
+    'q11': 'logits1',
+    'q22': 'logits2',
+    'beta_samples': 'beta_samples',
+    'betas': 'betas',
+    'beta_active': 'beta_active',
+    'terminated1': 'terminated1',
+    'terminated2': 'terminated2',
+}
+
+
+def _n_discrete_actions(data):
+    """Number of level-1 actions from Q11s width, else max(action)+1."""
+    Q_int = data.get('Q_int')
+    if Q_int is not None and Q_int.ndim > 1 and Q_int.shape[1] > 0:
+        return int(Q_int.shape[1])
+    actions = data.get('action')
+    if actions is not None and np.size(actions):
+        return int(np.max(actions)) + 1
+    return 0
+
+
+def resolve_action_legend(n_actions, actions_arg='auto'):
+    """Return n_actions labels. auto: 6=Pong, 9=MsPacman; extras are aN."""
+    if n_actions <= 0:
+        return []
+    if actions_arg in ACTION_LEGENDS:
+        names = list(ACTION_LEGENDS[actions_arg])
+        source = actions_arg
+    elif n_actions == len(PONG_ACTIONS):
+        names = list(PONG_ACTIONS)
+        source = 'pong (auto)'
+    elif n_actions == len(PACMAN_ACTIONS):
+        names = list(PACMAN_ACTIONS)
+        source = 'pacman (auto)'
+    else:
+        names = []
+        source = f'generic ({n_actions} actions)'
+    legend = [names[i] if i < len(names) else f'a{i}' for i in range(n_actions)]
+    print(f"[draw] Action legend ({source}): {legend}")
+    return legend
+
+
+def _as_col(arr):
+    """Squeeze and reshape to (N, 1) for single-series panels.
+
+    Args:
+        arr: Array of one critic over time.
+
+    Returns:
+        Column array of shape (N, 1).
+    """
+    flat = np.squeeze(arr)
+    if flat.ndim == 0:
+        flat = flat.reshape(1)
+    if flat.ndim == 1:
+        return flat.reshape(-1, 1)
+    return flat
+
+
+def normalize_panel_names(panel_names):
+    """Validate/normalize panel names; at most MAX_ACTION_PANELS."""
+    if not panel_names:
+        panel_names = list(DEFAULT_ACTION_PANELS)
+    if len(panel_names) > MAX_ACTION_PANELS:
+        raise ValueError(
+            f"At most {MAX_ACTION_PANELS} panels allowed, got {len(panel_names)}: {panel_names}"
+        )
+    normalized = []
+    unknown = []
+    for name in panel_names:
+        key = PANEL_ALIASES.get(name.lower().strip())
+        if key is None:
+            unknown.append(name)
+        else:
+            normalized.append(key)
+    if unknown:
+        available = ', '.join(sorted(set(PANEL_ALIASES.keys())))
+        raise ValueError(
+            f"Unknown panel name(s): {unknown}. Available: {available}"
+        )
+    return normalized
+
+
+def build_available_panels(data, actions_arg='auto'):
+    """Build a dict of panel_key -> panel_cfg from loaded eval arrays."""
+    action_legend = resolve_action_legend(_n_discrete_actions(data), actions_arg)
+    panels = {}
+
+    Q_int = data.get('Q_int')
+    Q_ext = data.get('Q_ext')
+    actions = data.get('action')
+    options = data.get('option')
+    betas = data.get('betas')
+    beta_active = data.get('beta_active')
+    beta_samples = data.get('beta_samples')
+    beta2 = data.get('beta2')
+    terminated1 = data.get('terminated1')
+    terminated2 = data.get('terminated2')
+
+    if Q_int is not None:
+        n_cols = Q_int.shape[1] if Q_int.ndim > 1 else 1
+        panels['logits1'] = {
+            'value': Q_int,
+            'legend': action_legend[:n_cols] if action_legend else [f'a{i}' for i in range(n_cols)],
+            'plot_columns': n_cols > 1,
+            'title': 'logits1 (level1)',
+        }
+    if Q_ext is not None:
+        panels['logits2'] = {
+            'value': Q_ext,
+            'legend': [f'opt{i}' for i in range(Q_ext.shape[1])],
+            'plot_columns': True,
+            'title': 'logits2 (level2)',
+        }
+    if options is not None:
+        options_flat = _as_col(options)
+        n_opts = int(np.max(options_flat)) + 1 if options_flat.size else 1
+        panels['option2'] = {
+            'value': options_flat,
+            'legend': ['option'],
+            'ylim': (-0.5, max(n_opts - 0.5, 0.5)),
+            'plot_style': 'dots',
+            'markersize': 7,
+            'title': 'option2 (played)',
+        }
+    if actions is not None:
+        actions_flat = _as_col(actions)
+        n_acts = int(np.max(actions_flat)) + 1 if actions_flat.size else 1
+        panels['action'] = {
+            'value': actions_flat,
+            'legend': ['action'],
+            'ylim': (-0.5, max(n_acts - 0.5, 0.5)),
+            'plot_style': 'dots',
+            'markersize': 7,
+            'title': 'action (chosen)',
+        }
+    if beta2 is not None:
+        panels['beta2'] = {
+            'value': _as_col(beta2),
+            'legend': ['beta2'],
+            'ylim': (0.0, 1.0),
+            'plot_style': 'dots',
+            'markersize': 6,
+            'title': 'beta2',
+        }
+    elif beta_active is not None:
+        # Older evals: only beta_active (== beta2 of current option)
+        panels['beta2'] = {
+            'value': _as_col(beta_active),
+            'legend': ['beta2'],
+            'ylim': (0.0, 1.0),
+            'plot_style': 'dots',
+            'markersize': 6,
+            'title': 'beta2 (beta_active)',
+        }
+    if terminated1 is not None:
+        panels['terminated1'] = {
+            'value': _as_col(terminated1),
+            'legend': ['terminated1'],
+            'ylim': (-0.1, 1.1),
+            'plot_style': 'dots',
+            'markersize': 7,
+            'title': 'terminated1',
+        }
+    if terminated2 is not None:
+        panels['terminated2'] = {
+            'value': _as_col(terminated2),
+            'legend': ['terminated2'],
+            'ylim': (-0.1, 1.1),
+            'plot_style': 'dots',
+            'markersize': 7,
+            'title': 'terminated2',
+        }
+    if beta_samples is not None:
+        panels['beta_samples'] = {
+            'value': _as_col(beta_samples),
+            'legend': ['terminate'],
+            'ylim': (-0.1, 1.1),
+            'plot_style': 'dots',
+            'markersize': 7,
+            'title': 'beta (sampled terminate)',
+        }
+        # Alias for older naming when terminated2 file is absent
+        if 'terminated2' not in panels:
+            panels['terminated2'] = dict(panels['beta_samples'])
+            panels['terminated2']['title'] = 'terminated2 (beta_samples)'
+    if betas is not None:
+        beta_panel = {
+            'value': betas,
+            'legend': [f'opt{i}' for i in range(betas.shape[1])] if betas.ndim > 1 else ['beta'],
+            'ylim': (0.0, 1.0),
+            'plot_columns': betas.ndim > 1 and betas.shape[1] > 1,
+            'plot_style': 'dots',
+            'markersize': 5,
+            'title': 'beta probabilities P(terminate | opt_i)',
+        }
+        if beta_active is not None:
+            beta_panel['overlay'] = {
+                'value': _as_col(beta_active).reshape(-1),
+                'legend': ['beta_active (current option)'],
+                'color': 'black',
+                'plot_style': 'dots',
+                'markersize': 8,
+            }
+        panels['betas'] = beta_panel
+    if beta_active is not None:
+        panels['beta_active'] = {
+            'value': _as_col(beta_active),
+            'legend': ['beta_active'],
+            'ylim': (0.0, 1.0),
+            'plot_style': 'dots',
+            'markersize': 6,
+            'title': 'beta_active P(terminate)',
+        }
+
+    return panels
+
+
+def select_panels(available_panels, panel_names):
+    """Pick requested panels in order; skip missing with a warning."""
+    values_dict = {}
+    for name in panel_names:
+        if name not in available_panels:
+            print(f"[draw] Warning: panel '{name}' not available in loaded data, skipping")
+            continue
+        cfg = dict(available_panels[name])
+        title = cfg.pop('title', name)
+        values_dict[title] = cfg
+    return values_dict
+
+
+def _critic_pair_panel(level1, level2, labels):
+    """Stack two critic series into one plot panel.
+
+    Args:
+        level1: First series, or None.
+        level2: Second series, or None.
+        labels: Names for level 1 and level 2.
+
+    Returns:
+        Panel dict, or None when both series are missing.
+    """
+    columns = []
+    legend = []
+    if level1 is not None:
+        columns.append(_as_col(level1))
+        legend.append(labels[0])
+    if level2 is not None:
+        columns.append(_as_col(level2))
+        legend.append(labels[1])
+    if not columns:
+        return None
+    return {'value': np.hstack(columns), 'legend': legend}
+
+
+def _option_panel(data):
+    """Panel of the option index played at each step.
+
+    Args:
+        data: Loaded eval arrays. Uses ``option`` and, when present, ``Q_ext``.
+
+    Returns:
+        Panel dict, or None when the option series is missing.
+    """
+    options = data.get('option')
+    if options is None:
+        return None
+    options_flat = _as_col(options)
+    logits2 = data.get('Q_ext')
+    if logits2 is not None and logits2.ndim > 1:
+        n_options = logits2.shape[1]
+    elif options_flat.size:
+        n_options = int(np.max(options_flat)) + 1
+    else:
+        n_options = 1
+    return {
+        'value': options_flat,
+        'legend': ['option'],
+        'ylim': (-0.5, max(n_options - 0.5, 0.5)),
+        'plot_style': 'dots',
+        'markersize': 7,
+    }
+
+
+def _critic_values_dict(data):
+    """Available intrinsic critics, external critics, played option and reward.
+
+    Args:
+        data: Loaded eval arrays.
+
+    Returns:
+        Ordered plot dict for ``VS_short``.
+    """
+    values_dict = {}
+    intrinsic_panel = _critic_pair_panel(
+        data.get('Vs_intrinsic'), data.get('Vs_intrinsic2'), ('V_int1', 'V_int2'),
+    )
+    external_panel = _critic_pair_panel(
+        data.get('Vs'), data.get('Vs2'), ('V1', 'V2'),
+    )
+    option_panel = _option_panel(data)
+    if intrinsic_panel is not None:
+        values_dict['intrinsic'] = intrinsic_panel
+    if external_panel is not None:
+        values_dict['external'] = external_panel
+    if option_panel is not None:
+        values_dict['option'] = option_panel
+    if data.get('rewards') is not None:
+        values_dict['reward'] = {'value': data['rewards']}
+    return values_dict
+
+
 def draw_frames_with_info(values, images, experiment_title, start_idx=0, stop_idx=-1, WINDOWSIZE=34, pad=1):
     """
     Draw frames with overlaid value plots.
@@ -63,6 +398,10 @@ def draw_frames_with_info(values, images, experiment_title, start_idx=0, stop_id
     
     Returns list of images drawn with info.
     """
+    stop_idx = len(images) if stop_idx < 0 else min(stop_idx, len(images))
+    if start_idx >= stop_idx:
+        return []
+
     # Create figure
     fig = plt.figure(figsize=(20, 20))
     fig.suptitle(experiment_title)
@@ -77,13 +416,11 @@ def draw_frames_with_info(values, images, experiment_title, start_idx=0, stop_id
     for n_row in range(int(skip_v1_v2), n_values):
         value_name = list(values.keys())[n_row]
         axs[value_name] = plt.subplot(gs[n_row, :3])
-        axs[value_name].set_ylim(bottom=np.min(values[value_name]['value']),
-                                 top=np.max(values[value_name]['value']))
+        limits = values[value_name].get('ylim', (np.min(values[value_name]['value']),
+                                                np.max(values[value_name]['value'])))
+        axs[value_name].set_ylim(*limits)
 
     image_axs = plt.subplot(gs[0:n_values, 3:])
-
-    if stop_idx < 0:
-        stop_idx = len(images)
 
     # Start loop
     results = []
@@ -97,12 +434,21 @@ def draw_frames_with_info(values, images, experiment_title, start_idx=0, stop_id
 
         # Plot values on axes
         for value_name in axs:
-            val_data = values[value_name]['value']
-            axs[value_name].set_ylim(bottom=np.min(val_data), top=np.max(val_data))
+            panel = values[value_name]
+            val_data = panel['value']
+            axs[value_name].set_ylim(*panel.get('ylim', (np.min(val_data), np.max(val_data))))
             axs[value_name].set_title(value_name, fontstyle='italic')
-            axs[value_name].plot(val_data[start:end])
+            dots = panel.get('plot_style') == 'dots'
+            axs[value_name].plot(val_data[start:end], marker='o' if dots else None,
+                                 linestyle='None' if dots else '-', markersize=panel.get('markersize', 6))
             axs[value_name].axvline(x=dotpos, color='green')
-            legend = values[value_name].get('legend', None)
+            legend = panel.get('legend')
+            overlay = panel.get('overlay')
+            if overlay is not None:
+                axs[value_name].plot(overlay['value'][start:end], 'o',
+                                     color=overlay.get('color', 'black'),
+                                     markersize=overlay.get('markersize', 8))
+                legend = list(legend or []) + overlay.get('legend', ['overlay'])
             if legend is not None:
                 axs[value_name].legend(legend, loc="lower right")
 
@@ -167,6 +513,11 @@ def draw_frames_with_restored(images, restored_images, experiment_title, start_i
     """
     Draw original and restored frames side-by-side.
     """
+    available_frames = min(len(images), len(restored_images))
+    stop_idx = available_frames if stop_idx < 0 else min(stop_idx, available_frames)
+    if start_idx >= stop_idx:
+        return []
+
     fig = plt.figure(figsize=(14, 7))
     fig.suptitle(experiment_title)
     fig.tight_layout(pad=pad)
@@ -174,11 +525,6 @@ def draw_frames_with_restored(images, restored_images, experiment_title, start_i
     gs = gridspec.GridSpec(1, 2)
     ax_orig = plt.subplot(gs[0, 0])
     ax_rest = plt.subplot(gs[0, 1])
-
-    if stop_idx < 0:
-        stop_idx = min(len(images), len(restored_images))
-    else:
-        stop_idx = min(stop_idx, len(images), len(restored_images))
 
     results = []
     for idx in tqdm(range(start_idx, stop_idx), desc="Drawing restored frames"):
@@ -310,7 +656,9 @@ def download_eval_files(eval_folder, local_dir, server, username, remote_project
         'Q11s.npy', 'Q22s.npy', 'Q21s.npy', 'aas.npy',
         'Frames_normalized_orig.npy', 'Vs.npy', 'Vs2.npy',
         'rewards.npy', 'gs2.npy', 'gs1.npy', 'ss.npy', 'ss2.npy',
-        'x_restoreds.npy'
+        'x_restoreds.npy', 'oos.npy', 'Vs_intrinsic.npy', 'Vs_intrinsic2.npy',
+        'beta_logits.npy', 'beta_active.npy', 'beta_samples.npy',
+        'terminated1s.npy', 'terminated2s.npy', 'beta2s.npy', 'betas.npy',
     ]
     
     # Find files to download
@@ -373,6 +721,16 @@ def load_eval_data(eval_folder, local_dir):
     
     # Mapping from file suffixes to data keys
     suffix_to_key = {
+        'oos.npy': 'option',
+        'Vs_intrinsic2.npy': 'Vs_intrinsic2',
+        'Vs_intrinsic.npy': 'Vs_intrinsic',
+        'beta_logits.npy': 'beta_logits',
+        'beta_active.npy': 'beta_active',
+        'beta_samples.npy': 'beta_samples',
+        'terminated1s.npy': 'terminated1',
+        'terminated2s.npy': 'terminated2',
+        'beta2s.npy': 'beta2',
+        'betas.npy': 'betas',
         'Q11s.npy': 'Q_int',      # Level 1 logits (intrinsic/mixed)
         'Q22s.npy': 'Q_ext',      # Level 2 logits (extrinsic)
         'aas.npy': 'action',      # Selected actions
@@ -400,128 +758,50 @@ def load_eval_data(eval_folder, local_dir):
     return data
 
 
-def create_action_gif(data, eval_folder, local_dir, fps=3, start_idx=0, stop_idx=300, window_size=34):
-    """
-    Create actions visualization GIF showing Q-values and selected actions.
-    """
-    print("\n[draw] Creating actions visualization...")
-    
-    frames = data['frames']
-    
-    # Get action legend from environment (Pong has 6 actions)
-    action_legend = ["noop", "fire", "right", "left", "rightfire", "leftfire"]
-    
-    # Prepare Q-values - handle different action spaces
-    Q_int = data.get('Q_int', None)
-    Q_ext = data.get('Q_ext', None)
-    actions = data.get('action', None)
-    
-    if Q_int is not None:
-        print(f"[draw] Q_int shape: {Q_int.shape}, range: [{np.min(Q_int):.2f}, {np.max(Q_int):.2f}]")
-    if Q_ext is not None:
-        print(f"[draw] Q_ext shape: {Q_ext.shape}, range: [{np.min(Q_ext):.2f}, {np.max(Q_ext):.2f}]")
-    if actions is not None:
-        print(f"[draw] Actions shape: {actions.shape}")
-    
-    # Build values dict
-    values_dict = {}
-    if Q_ext is not None:
-        # Q22s = level 2 logits (16-dim for a2)
-        values_dict['logits2 (level2)'] = {'value': Q_ext, 'legend': [str(i) for i in range(Q_ext.shape[1])]}
-    if Q_int is not None:
-        # Q11s = level 1 logits (action space dim for a1)
-        values_dict['logits1 (level1)'] = {'value': Q_int, 'legend': action_legend[:Q_int.shape[1]] if len(Q_int.shape) > 1 else action_legend}
-    if actions is not None:
-        # Squeeze actions if needed
-        if len(actions.shape) > 1:
-            actions = np.squeeze(actions, axis=1)
-        values_dict['action'] = {'value': actions.reshape(-1, 1), 'legend': action_legend}
-    
-    # Create frames
+def create_action_gif(data, eval_folder, local_dir, fps=3, start_idx=0, stop_idx=300,
+                      window_size=34, panels=None, actions='auto'):
+    """Write actions.mp4 with selected available action/logit/termination panels."""
+    panel_names = normalize_panel_names(panels)
+    available = build_available_panels(data, actions_arg=actions)
+    values_dict = select_panels(available, panel_names)
+    if not values_dict:
+        print("[draw] No requested action panels available, skipping.")
+        return
+
     dd = draw_frames_with_info(
-        values_dict,
-        frames,
-        f'{eval_folder} - Actions',
-        start_idx=start_idx,
-        stop_idx=stop_idx,
-        WINDOWSIZE=window_size
+        values_dict, data['frames'], f'{eval_folder} - Actions',
+        start_idx=start_idx, stop_idx=stop_idx, WINDOWSIZE=window_size,
     )
-    
-    # Crop if needed (based on original code)
-    CROP_BELOW = 1650
-    dd = [k[:CROP_BELOW] for k in dd]
-    
-    # Save
+    if not dd:
+        print("[draw] No action frames in the requested range, skipping.")
+        return
+    dd = [frame[:1650] for frame in dd]
     output_path = os.path.join(local_dir, "actions.mp4")
-    print(f"[draw] Saving to {output_path}")
     imageio.mimsave(output_path, dd, fps=fps)
-    print(f"[draw] Actions GIF saved!")
-    
-    del dd
+    print(f"[draw] Saved actions: {output_path}")
+    return output_path
 
 
 def create_values_gif(data, eval_folder, local_dir, fps=3, start_idx=0, stop_idx=300, window_size=34):
-    """
-    Create values visualization GIF showing V1, V2 and rewards.
-    """
-    print("\n[draw] Creating values visualization...")
-    
-    frames = data['frames']
-    Vs = data.get('Vs', None)
-    Vs2 = data.get('Vs2', None)
-    rewards = data.get('rewards', None)
-    
-    if Vs is not None:
-        print(f"[draw] Vs shape: {Vs.shape}, range: [{np.min(Vs):.2f}, {np.max(Vs):.2f}]")
-        # Expand dims if needed
-        if len(Vs.shape) == 1:
-            Vs = np.expand_dims(Vs, axis=1)
-    if Vs2 is not None:
-        print(f"[draw] Vs2 shape: {Vs2.shape}, range: [{np.min(Vs2):.2f}, {np.max(Vs2):.2f}]")
-        if len(Vs2.shape) == 1:
-            Vs2 = np.expand_dims(Vs2, axis=1)
-    if rewards is not None:
-        print(f"[draw] Rewards shape: {rewards.shape}")
-        print(f"[draw] Reward stats: mean={np.mean(rewards):.2f}, max={np.max(rewards):.2f}, min={np.min(rewards):.2f}")
-    
-    # Build values dict
-    values_dict = {}
-    
-    # Combine V1 and V2 with clear labels
-    if Vs is not None and Vs2 is not None:
-        values_dict['V1_and_V2'] = {
-            'value': np.hstack([Vs, Vs2]),
-            'legend': ["V1 (level1)", "V2 (level2)"]
-        }
-    elif Vs is not None:
-        values_dict['V1 (level1)'] = {'value': Vs}
-    elif Vs2 is not None:
-        values_dict['V2 (level2)'] = {'value': Vs2}
-    
-    if rewards is not None:
-        values_dict['reward'] = {'value': rewards}
-    
-    # Create frames
+    """Write VS_short.mp4 with available intrinsic/external critics, option and reward."""
+    values_dict = _critic_values_dict(data)
+    if not values_dict:
+        print("[draw] No critic/reward panels available, skipping.")
+        return
+
     dd = draw_frames_with_info(
-        values_dict,
-        frames,
-        f'{eval_folder} - Values',
-        start_idx=start_idx,
-        stop_idx=stop_idx,
-        WINDOWSIZE=window_size
+        values_dict, data['frames'], f'{eval_folder} - Values',
+        start_idx=start_idx, stop_idx=stop_idx, WINDOWSIZE=window_size,
     )
-    
-    # Crop if needed (based on original code)
-    CROP_BELOW = 1450
-    dd = [k[:CROP_BELOW] for k in dd]
-    
-    # Save
+    if not dd:
+        print("[draw] No value frames in the requested range, skipping.")
+        return
+    crop_below = 1750 if len(values_dict) > 2 else 1450
+    dd = [frame[:crop_below] for frame in dd]
     output_path = os.path.join(local_dir, "VS_short.mp4")
-    print(f"[draw] Saving to {output_path}")
     imageio.mimsave(output_path, dd, fps=fps)
-    print(f"[draw] Values GIF saved!")
-    
-    del dd
+    print(f"[draw] Saved values: {output_path}")
+    return output_path
 
 
 def create_restored_gif(data, eval_folder, local_dir, fps=3, start_idx=0, stop_idx=300):
@@ -546,12 +826,16 @@ def create_restored_gif(data, eval_folder, local_dir, fps=3, start_idx=0, stop_i
         start_idx=start_idx,
         stop_idx=stop_idx,
     )
+    if not dd:
+        print("[draw] No restored frames in the requested range, skipping.")
+        return
 
     output_path = os.path.join(local_dir, "x_restoreds.mp4")
     print(f"[draw] Saving to {output_path}")
     imageio.mimsave(output_path, dd, fps=fps)
     print(f"[draw] x_restoreds GIF saved!")
     del dd
+    return output_path
 
 
 def main():
@@ -584,8 +868,16 @@ Example:
                        help='Stop frame index (default: 300, -1 for all)')
     parser.add_argument('--window-size', type=int, default=34,
                        help='Window size for value plots (default: 34)')
+    parser.add_argument('--actions', choices=['auto', 'pong', 'pacman'], default='auto',
+                       help='Action labels for logits1 (default: auto)')
+    parser.add_argument('--panels', nargs='+', default=None, metavar='PARAM',
+                       help='Up to 4 action panels; default: available logits2, logits1, action')
     
     args = parser.parse_args()
+    try:
+        panel_names = normalize_panel_names(args.panels)
+    except ValueError as error:
+        parser.error(str(error))
     
     # Determine local directory
     local_dir = args.local_dir if args.local_dir else args.eval_folder
@@ -628,38 +920,48 @@ Example:
     print(f"\n[main] Creating GIFs for frames {args.start_idx} to {args.stop_idx}")
     
     # Create GIFs
+    output_paths = []
     try:
-        create_action_gif(data, args.eval_folder, local_dir, 
+        output_path = create_action_gif(data, args.eval_folder, local_dir,
                          fps=args.fps, start_idx=args.start_idx, 
-                         stop_idx=args.stop_idx, window_size=args.window_size)
+                         stop_idx=args.stop_idx, window_size=args.window_size,
+                         panels=panel_names, actions=args.actions)
+        if output_path is not None:
+            output_paths.append(output_path)
     except Exception as e:
         print(f"[main] Error creating action GIF: {e}")
         import traceback
         traceback.print_exc()
     
     try:
-        create_values_gif(data, args.eval_folder, local_dir,
+        output_path = create_values_gif(data, args.eval_folder, local_dir,
                          fps=args.fps, start_idx=args.start_idx,
                          stop_idx=args.stop_idx, window_size=args.window_size)
+        if output_path is not None:
+            output_paths.append(output_path)
     except Exception as e:
         print(f"[main] Error creating values GIF: {e}")
         import traceback
         traceback.print_exc()
 
     try:
-        create_restored_gif(
+        output_path = create_restored_gif(
             data, args.eval_folder, local_dir,
             fps=args.fps, start_idx=args.start_idx, stop_idx=args.stop_idx
         )
+        if output_path is not None:
+            output_paths.append(output_path)
     except Exception as e:
         print(f"[main] Error creating x_restored GIF: {e}")
         import traceback
         traceback.print_exc()
     
-    print(f"\n[main] Done! Output files in: {local_dir}")
-    print(f"  - {os.path.join(local_dir, 'actions.mp4')}")
-    print(f"  - {os.path.join(local_dir, 'VS_short.mp4')}")
-    print(f"  - {os.path.join(local_dir, 'x_restoreds.mp4')}")
+    if output_paths:
+        print("\n[main] Written videos:")
+        for output_path in output_paths:
+            print(f"  - {output_path}")
+    else:
+        print("\n[main] No visualization videos written.")
 
 
 if __name__ == '__main__':

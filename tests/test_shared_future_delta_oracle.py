@@ -300,7 +300,7 @@ class SharedFutureDeltaOracleTest(unittest.TestCase):
                         and node.name == 'create_restored_gif')
         calls = []
         scope = {
-            'draw_frames_with_restored': lambda frames, restored, *args, **kwargs: calls.append(restored),
+            'draw_frames_with_restored': lambda frames, restored, *args, **kwargs: calls.append(restored) or [frames[0]],
             'os': SimpleNamespace(path=SimpleNamespace(join=lambda *parts: '/'.join(parts))),
             'imageio': SimpleNamespace(mimsave=lambda *args, **kwargs: calls.append('saved')),
         }
