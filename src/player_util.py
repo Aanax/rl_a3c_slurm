@@ -19,12 +19,20 @@ class Agent(object):
         self.values = []
         self.values2 = []  # V2 values for hierarchical models
         self.values_intrinsic = []
+        self.values_intrinsic2 = []
         self.log_probs = []
         self.log_probs2 = []  # Actor2 log probs for hierarchical models
         self.rewards = []
         self.entropies = []
         self.entropies2 = []  # Actor2 entropies for hierarchical models
+        self.actions2 = []
         self.x_restoreds = []
+        self.oracle2_preds = []
+        self.s1_states = []
+        self.s2_states = []
+        self.option_end_values = []
+        self.option_end_intrinsic = []
+        self.option_end_oracle = []
         self.kls = []
         self.states = []
         self.next_states = []
@@ -35,30 +43,113 @@ class Agent(object):
         self.gpu_id = -1
         self.hidden_size = args.hidden_size
 
+    def _store_option(self, logit2, action2, value2):
+        """Record the option already sampled inside the model.
+
+        Args:
+            logit2: Option-policy logits.
+            action2: Sampled option index.
+            value2: Level-2 value at this step.
+        """
+        prob2 = F.softmax(logit2, dim=1)
+        log_prob2 = F.log_softmax(logit2, dim=1)
+        entropy2 = -(log_prob2 * prob2).sum(1)
+        self.entropies2.append(entropy2)
+        self.log_probs2.append(log_prob2.gather(1, action2))
+        self.values2.append(value2)
+        self.actions2.append(action2)
+
+    def _store_hidden_transition(self, s1, s2, pred_s2):
+        """Record hidden states and the level-2 oracle prediction.
+
+        Args:
+            s1: Detached shared-encoder map at this step.
+            s2: Detached level-2 feature map at this step.
+            pred_s2: Level-2 oracle prediction at this step.
+        """
+        self.s1_states.append(s1)
+        self.s2_states.append(s2)
+        self.oracle2_preds.append(pred_s2)
+        if self.done:
+            self.s1_states.append(torch.zeros_like(s1))
+            self.s2_states.append(torch.zeros_like(s2))
+
+    def _as_option_id(self, option_id):
+        """Read one option index out of a tensor or a plain number.
+
+        Args:
+            option_id: Option index stored on the player or returned by the model.
+
+        Returns:
+            Python int option index.
+        """
+        if torch.is_tensor(option_id):
+            return int(option_id.view(-1)[0].item())
+        return int(option_id)
+
+    def _remember_finished_option(self, state, finished_option, prior_memory):
+        """Store the level-1 bootstraps of a finished option.
+
+        Args:
+            state: Observation at the boundary, shape ``[1, ...]``.
+            finished_option: Option index that ended before the current step.
+            prior_memory: Histories before the real forward at this observation.
+        """
+        current_memory = self.model.get_memory_state()
+        try:
+            self.model.set_memory_state(prior_memory)
+            with torch.no_grad():
+                output = self.model(
+                    state, self.hx, self.cx, option_index=finished_option,
+                )
+        finally:
+            self.model.set_memory_state(current_memory)
+        self.option_end_values[-1] = output[0].detach()
+        self.option_end_intrinsic[-1] = output[5].detach()
+        self.option_end_oracle[-1] = output[4].detach()
+
     def action_train(self):
 
         current_state = self.state.unsqueeze(0)
+        two_level = getattr(self.model, 'is_oracle_two_level', False)
+        prior_memory = self.model.get_memory_state() if two_level else None
+        finished_option = None
+        if two_level and self.actions2:
+            finished_option = self.actions2[-1]
         model_output = self.model(
             current_state, self.hx, self.cx, None
         )
-        if getattr(self.model, 'predicts_shared_diff', False):
+        if getattr(self.model, 'predicts_shared_diff', False) and not two_level:
             shared_t = model_output[-1].detach()
             model_output = model_output[:-1]
         else:
             shared_t = None
-        if len(model_output) == 4:
+        pred_s2 = None
+        if two_level:
+            value_intrinsic2 = model_output[-4]
+            s1_t = model_output[-3]
+            s2_t = model_output[-2]
+            pred_s2 = model_output[-1]
+            (
+                value, logit, self.hx, self.cx, x_restored, value_intrinsic,
+                value2, logit2, action2,
+            ) = model_output[:-4]
+            kl = None
+        elif len(model_output) == 4:
             value, logit, self.hx, self.cx = model_output
             x_restored = None
             kl = None
             value_intrinsic = None
             value2 = None
             logit2 = None
+            action2 = None
         elif len(model_output) == 5:
             value, logit, self.hx, self.cx, x_restored = model_output
             kl = None
             value2 = None
             logit2 = None
             value_intrinsic = None
+            action2 = None
         elif len(model_output) == 6:
             if isinstance(self.model, (model_module.A3CRules2378OracleIntrinsicCritic, model_module.A3CRules2378OracleFCIntrinsicCritic, model_module._IntrinsicCriticMixin)):
                 value, logit, self.hx, self.cx, x_restored, value_intrinsic = model_output
@@ -68,11 +159,13 @@ class Agent(object):
                 value_intrinsic = None
             value2 = None
             logit2 = None
+            action2 = None
         elif len(model_output) == 8:
             # Hierarchical model: V1, a1, hx, cx, None, None, V2, a2
             value, logit, self.hx, self.cx, _, _, value2, logit2 = model_output
             x_restored = None
             kl = None
+            action2 = None
         else:
             raise ValueError(f"Unexpected model output length: {len(model_output)}. Expected 4, 5, 6, or 8.")
         
@@ -83,8 +176,14 @@ class Agent(object):
         action = prob.multinomial(1).data
         log_prob = log_prob.gather(1, action)
         
-        # Handle actor2 if hierarchical model
-        if logit2 is not None:
+        if action2 is not None:
+            if (
+                finished_option is not None
+                and self._as_option_id(action2) != self._as_option_id(finished_option)
+            ):
+                self._remember_finished_option(current_state, finished_option, prior_memory)
+            self._store_option(logit2, action2, value2)
+        elif logit2 is not None:
             prob2 = F.softmax(logit2, dim=1)
             log_prob2 = F.log_softmax(logit2, dim=1)
             entropy2 = -(log_prob2 * prob2).sum(1)
@@ -109,6 +208,8 @@ class Agent(object):
                 )
 
         if self.done:
+            if two_level:
+                self.model.reset_memory()
             if hasattr(self.model, 'running_mem'):
                 self.model.running_mem = torch.zeros_like(self.model.running_mem)
             if hasattr(self.model, 'prev_x_conv'):
@@ -131,6 +232,12 @@ class Agent(object):
         self.next_states.append(self.state.unsqueeze(0))
         if x_restored is not None:
             self.x_restoreds.append(x_restored)
+        if pred_s2 is not None:
+            self._store_hidden_transition(s1_t, s2_t, pred_s2)
+            self.values_intrinsic2.append(value_intrinsic2)
+            self.option_end_values.append(None)
+            self.option_end_intrinsic.append(None)
+            self.option_end_oracle.append(None)
         if kl is not None:
             self.kls.append(kl)
         return self
@@ -147,6 +254,8 @@ class Agent(object):
                     self.hx = torch.zeros(1, self.hidden_size)
                 # Reset model internal memory if applicable
                 try:
+                    if hasattr(self.model, 'reset_memory'):
+                        self.model.reset_memory()
                     if hasattr(self.model, 'running_mem'):
                         self.model.running_mem = torch.zeros_like(self.model.running_mem)
                     if hasattr(self.model, 'prev_x_conv'):
@@ -184,12 +293,20 @@ class Agent(object):
         self.values = []
         self.values2 = []
         self.values_intrinsic = []
+        self.values_intrinsic2 = []
         self.log_probs = []
         self.log_probs2 = []
         self.rewards = []
         self.entropies = []
         self.entropies2 = []
+        self.actions2 = []
         self.x_restoreds = []
+        self.oracle2_preds = []
+        self.s1_states = []
+        self.s2_states = []
+        self.option_end_values = []
+        self.option_end_intrinsic = []
+        self.option_end_oracle = []
         self.kls = []
         self.next_states = []
         self.states = []

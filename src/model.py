@@ -216,8 +216,6 @@ class EncoderRules234_2(nn.Module):
         # s1 dim 1024 at input? non flat!!! 64*4*4
         
         x = F.relu(self.conv1(x))
-
-        print(f"Final output shape: {x.shape}")
         return x, None, None, None
 
 class EncoderRules234_2_mem(nn.Module):
@@ -817,6 +815,7 @@ class A3CRules2378OracleNoSplitEncoders(nn.Module):
         shared = shared.view(shared.size(0), 64, 4, 4)
 
         actor_in, critic_in = self._branch_inputs(shared)
+
         actor_feat = self._encode_actor(actor_in)
         critic_feat = self._encode_critic(critic_in)
 
@@ -889,6 +888,21 @@ class _IntrinsicCriticMixin:
         return (self.critic_linear_intrinsic(actor_flat),)
 
 
+def _feature_memory_diffs(shared, gamma, total, count, weight, previous_weight):
+    if total is None or count == 0:
+        normalized = raw = torch.zeros_like(shared)
+        total = shared
+    else:
+        # The stored sum is scaled by the previous history weight.
+        raw = shared - total * ((1.0 - gamma) * previous_weight)
+        corrected = total * (previous_weight / weight)
+        normalized = shared - corrected
+        total = shared / weight + gamma * corrected
+        previous_weight = weight
+    weight += gamma ** count
+    return normalized, raw, total, count + 1, weight, previous_weight
+
+
 class _SharedFeatureDiffMixin:
     """Mixin: routes per-branch inputs via the temporal difference of shared-encoder features.
     Config-driven by `actor_input_mode` / `critic_input_mode` (from args), each one of:
@@ -922,19 +936,11 @@ class _SharedFeatureDiffMixin:
         super().__init__(num_inputs, action_space, args)
 
     def _memory_diffs(self, shared):
-        if self.memdiff_sum is None or self.memdiff_count == 0:
-            normalized = raw = torch.zeros_like(shared)
-            self.memdiff_sum = shared
-        else:
-            # The stored sum is scaled by the previous history weight.
-            raw = shared - self.memdiff_sum * ((1.0 - self.gamma_memory) * self.memdiff_w_prev)
-            corrected = self.memdiff_sum * (self.memdiff_w_prev / self.memdiff_w)
-            normalized = shared - corrected
-            self.memdiff_sum = shared / self.memdiff_w + self.gamma_memory * corrected
-            self.memdiff_w_prev = self.memdiff_w
-
-        self.memdiff_w += self.gamma_memory ** self.memdiff_count
-        self.memdiff_count += 1
+        (normalized, raw, self.memdiff_sum, self.memdiff_count,
+         self.memdiff_w, self.memdiff_w_prev) = _feature_memory_diffs(
+            shared, self.gamma_memory, self.memdiff_sum, self.memdiff_count,
+            self.memdiff_w, self.memdiff_w_prev,
+        )
         return normalized, raw
 
     def _branch_inputs(self, shared):
@@ -1042,3 +1048,201 @@ class A3CRules2378OracleNoSplitSharedFutureDiffIntrinsicCritic(
         _FutureSharedDiffTargetMixin, _SharedFeatureDiffMixin, _IntrinsicCriticMixin,
         A3CRules2378OracleNoSplitEncoders):
     pass
+
+
+def _init_level_linear(linear, weight_scale):
+    fan_in, _ = nn.init._calculate_fan_in_and_fan_out(linear.weight)
+    std = 1.0 / math.sqrt(fan_in)
+    nn.init.normal_(linear.weight, mean=0.0, std=std)
+    linear.bias.data.fill_(0)
+    linear.weight.data.mul_(weight_scale)
+
+
+class A3CRules2378OracleTwoLevel(A3CRules2378OracleNoSplitSharedDiffIntrinsicCritic):
+    """Two-level oracle conditioned on an option one-hot.
+
+    Args:
+        num_inputs: Number of observation channels.
+        action_space: Environment action space. Uses ``action_space.n``.
+        args: Run config. Reads ``num_options``.
+    """
+
+    predicts_shared_diff = True
+    is_oracle_two_level = True
+
+    def __init__(self, num_inputs, action_space, args):
+        super(A3CRules2378OracleTwoLevel, self).__init__(
+            num_inputs, action_space, args
+        )
+        del self.decoder
+        self.num_options = getattr(args, 'num_options', 8)
+        actor_channels = self._actor_branch_channels()
+        critic_channels = self._critic_branch_channels()
+        actor_dim = actor_channels * 16
+        critic_dim = critic_channels * 16
+        s2_channels = 32
+        memory_modes = ('concat_memdiff', 'concat_memdiff_raw')
+        actor2_channels = s2_channels * (2 if self.actor_input_mode in memory_modes else 1)
+        critic2_channels = s2_channels * (2 if self.critic_input_mode in memory_modes else 1)
+        self.level2_encoder = EncoderRules234_2()
+        self.oracle1_head = nn.Conv2d(
+            actor_channels + self.num_options, 64, kernel_size=1,
+        )
+        self.oracle2_head = nn.Conv2d(actor2_channels, s2_channels, kernel_size=1)
+        self._init_branch_conv(self.oracle1_head)
+        self._init_branch_conv(self.oracle2_head)
+        self.actor_linear = nn.Linear(actor_dim + self.num_options, action_space.n)
+        self.critic_linear = nn.Linear(critic_dim + self.num_options, 1)
+        self.critic_linear_intrinsic = nn.Linear(actor_dim + self.num_options, 1)
+        self.actor_linear2 = nn.Linear(actor2_channels * 16, self.num_options)
+        self.critic_linear2 = nn.Linear(critic2_channels * 16, 1)
+        self.critic_linear_intrinsic2 = nn.Linear(actor2_channels * 16, 1)
+        _init_level_linear(self.actor_linear, 0.01)
+        _init_level_linear(self.critic_linear, 1.0)
+        _init_level_linear(self.critic_linear_intrinsic, 1.0)
+        _init_level_linear(self.actor_linear2, 0.01)
+        _init_level_linear(self.critic_linear2, 1.0)
+        _init_level_linear(self.critic_linear_intrinsic2, 1.0)
+        self.reset_memory()
+
+    def get_memory_state(self):
+        return (
+            self.prev_shared, self.memdiff_sum, self.memdiff_count,
+            self.memdiff_w, self.memdiff_w_prev, self.memdiff2_sum,
+            self.memdiff2_count, self.memdiff2_w, self.memdiff2_w_prev,
+        )
+
+    def set_memory_state(self, state):
+        (self.prev_shared, self.memdiff_sum, self.memdiff_count,
+         self.memdiff_w, self.memdiff_w_prev, self.memdiff2_sum,
+         self.memdiff2_count, self.memdiff2_w, self.memdiff2_w_prev) = state
+
+    def reset_memory(self):
+        self.prev_shared = self.memdiff_sum = self.memdiff2_sum = None
+        self.memdiff_count = self.memdiff2_count = 0
+        self.memdiff_w = self.memdiff2_w = 0.0
+        self.memdiff_w_prev = self.memdiff2_w_prev = 1.0
+
+    def detach_memory(self):
+        for name in ('prev_shared', 'memdiff_sum', 'memdiff2_sum'):
+            value = getattr(self, name)
+            if value is not None:
+                setattr(self, name, value.detach())
+
+    def _level2_inputs(self, shared):
+        memory_modes = ('concat_memdiff', 'concat_memdiff_raw')
+        if self.actor_input_mode not in memory_modes and self.critic_input_mode not in memory_modes:
+            return shared, shared
+        (normalized, raw, self.memdiff2_sum, self.memdiff2_count,
+         self.memdiff2_w, self.memdiff2_w_prev) = _feature_memory_diffs(
+            shared, self.gamma_memory, self.memdiff2_sum, self.memdiff2_count,
+            self.memdiff2_w, self.memdiff2_w_prev,
+        )
+        def branch(mode):
+            if mode not in memory_modes:
+                return shared
+            diff = normalized if mode == 'concat_memdiff' else raw
+            return torch.cat([shared, diff], dim=1)
+        return branch(self.actor_input_mode), branch(self.critic_input_mode)
+
+    def _option_onehot(self, logits2, option_index=None):
+        """Build the option one-hot.
+
+        Args:
+            logits2: Option-policy logits.
+            option_index: Fixed option index. Sampled from ``logits2`` when omitted.
+
+        Returns:
+            Detached one-hot and the option index.
+        """
+        probs2 = F.softmax(logits2, dim=1)
+        if option_index is None:
+            if self.training:
+                option_index = probs2.multinomial(1)
+            else:
+                option_index = probs2.argmax(dim=1, keepdim=True)
+        else:
+            if not torch.is_tensor(option_index):
+                option_index = torch.tensor(option_index, device=probs2.device)
+            option_index = option_index.to(device=probs2.device, dtype=torch.long)
+            option_index = option_index.reshape(probs2.size(0), 1)
+        onehot = torch.zeros_like(probs2)
+        onehot.scatter_(1, option_index, 1.0)
+        return onehot.detach(), option_index
+
+    def _expected_external_value(self, critic_flat, logits2):
+        """External value averaged over the option distribution.
+
+        Args:
+            critic_flat: Critic features, shape ``[B, C]``.
+            logits2: Option-policy logits, shape ``[B, num_options]``.
+
+        Returns:
+            Expected external value, shape ``[B, 1]``.
+        """
+        probs = F.softmax(logits2, dim=1)
+        return self.critic_linear(torch.cat([critic_flat, probs], dim=1))
+
+    def _oracle_output(self, actor_feat):
+        """Skip the option-conditioned oracle until the one-hot exists.
+
+        Args:
+            actor_feat: Shared encoder map.
+
+        Returns:
+            The same map. ``forward`` replaces it with the oracle prediction.
+        """
+        return actor_feat
+
+    def _oracle1_with_option(self, actor_features, option_onehot):
+        """Predict the s1 change from routed actor features and the option.
+
+        Args:
+            actor_features: Routed actor map, shape ``[B, actor_channels, H, W]``.
+            option_onehot: Detached option one-hot, shape ``[B, num_options]``. 0,1,0,0,0,0,0,0
+
+        Returns:
+            Predicted s1 change, shape ``[B, 64, H, W]``.
+        """
+        option_map = option_onehot[:, :, None, None].expand(
+            -1, -1, actor_features.size(2), actor_features.size(3),
+        )
+        return self.oracle1_head(torch.cat([actor_features, option_map], dim=1))
+
+    def forward(self, inputs, hx, cx, mem=None, option_index=None, marginal_external=False):
+        actor_flat, critic_flat, _, shared = self._forward_core(inputs)
+        s2, _, _, _ = self.level2_encoder(shared)
+        actor2_features, critic2_features = self._level2_inputs(s2)
+        actor2_flat = actor2_features.reshape(s2.size(0), -1)
+        critic2_flat = critic2_features.reshape(s2.size(0), -1)
+        pred_s2 = self.oracle2_head(actor2_features)
+        logits2 = self.actor_linear2(actor2_flat)
+        value2 = self.critic_linear2(critic2_flat)
+        value_intrinsic2 = self.critic_linear_intrinsic2(actor2_flat)
+        if marginal_external:
+            self.marginal_external_value = self._expected_external_value(
+                critic_flat, logits2,
+            ).detach()
+        # Level-1 heads and oracle 1 see the option. Oracle 2 already ran without it.
+        option_onehot, option_index = self._option_onehot(logits2, option_index)
+        actor_features = actor_flat.reshape(shared.size(0), -1, 4, 4)
+        pred_s1 = self._oracle1_with_option(actor_features, option_onehot)
+        actor_in = torch.cat([actor_flat, option_onehot], dim=1)
+        critic_in = torch.cat([critic_flat, option_onehot], dim=1)
+        hx = torch.Tensor([0])
+        cx = torch.Tensor([0])
+        return (
+            self.critic_linear(critic_in),
+            self.actor_linear(actor_in),
+            hx,
+            cx,
+            pred_s1,
+            self.critic_linear_intrinsic(actor_in),
+            value2,
+            logits2,
+            option_index,
+            value_intrinsic2,
+            shared.detach(),
+            s2.detach(),
+            pred_s2,
+        )

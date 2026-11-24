@@ -157,6 +157,9 @@ def load_model_and_env(args):
 
 def _reset_model_memory(net):
     """Reset model internal memory if applicable."""
+    if hasattr(net, 'reset_memory'):
+        net.reset_memory()
+        return
     if hasattr(net, 'running_mem'):
         net.running_mem = torch.zeros((1, 64, 4, 4))
     if hasattr(net, 'prev_x_conv'):

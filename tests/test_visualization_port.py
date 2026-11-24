@@ -48,6 +48,10 @@ class EvaluationCompatibilityTest(unittest.TestCase):
         self.assertEqual(getattr(args, 'critic_input_mode', None), 'shared')
 
     def test_real_ablation_checkpoints_load_without_optional_hierarchy_class(self):
+        two_level_type = getattr(model, 'A3CRules2378OracleTwoLevel', None)
+        if two_level_type is not None:
+            self.addCleanup(setattr, model, 'A3CRules2378OracleTwoLevel', two_level_type)
+            del model.A3CRules2378OracleTwoLevel
         self.assertFalse(hasattr(model, 'A3CRules2378OracleTwoLevel'))
         for name, mode, width in (
             ('A3CRules2378NoOracleNoSplitSharedDiff', 'concat_memdiff', 2048),
