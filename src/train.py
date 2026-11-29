@@ -117,7 +117,10 @@ def train(rank, args, shared_model, optimizer, env_conf, frames_total):
             else:
                 # Keep the option that played last: it has not ended yet.
                 tail = player.model(
-                    player.state.unsqueeze(0), player.previous_s1, option=player.options[-1]
+                    player.state.unsqueeze(0),
+                    player.memdiff_sum,
+                    player.memdiff_count,
+                    option=player.options[-1],
                 )
                 value_tail = tail['value'].detach()
                 value_intrinsic_tail = tail['value_intrinsic'].detach()
@@ -256,8 +259,8 @@ def train(rank, args, shared_model, optimizer, env_conf, frames_total):
             optimizer.step()
 
             # The memory keeps gradients inside one batch only.
-            if player.previous_s1 is not None:
-                player.previous_s1 = player.previous_s1.detach()
+            if player.memdiff_sum is not None:
+                player.memdiff_sum = player.memdiff_sum.detach()
 
             # ---------------------------------------------------------------
             # 5. Logs

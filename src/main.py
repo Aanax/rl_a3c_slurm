@@ -49,6 +49,7 @@ args.entropy_coef = c.getfloat('entropy_coef')
 # Level 1
 args.gamma = c.getfloat('gamma')
 args.gamma_oracle = c.getfloat('gamma_oracle')
+args.gamma_memory = c.getfloat('gamma_memory')
 # Level 2
 args.num_options = c.getint('num_options')
 args.gamma2 = c.getfloat('gamma2')

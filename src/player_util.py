@@ -22,15 +22,16 @@ class Agent(object):
         self.info = None
         self.reward = 0
         self.eps_len = 0
-        # Memory: s1 of the previous step. None at the start of an episode.
-        self.previous_s1 = None
+        # Memory: discounted sum of earlier s1, and how many frames are in it.
+        self.memdiff_sum = None
+        self.memdiff_count = 0
         # s1 of every step of the current game, for monitoring. train.py saves and clears it.
         self.s1_history = []
         self.clear_actions()
 
     def action_train(self):
         state = self.state.unsqueeze(0)
-        out = self.model(state, self.previous_s1)
+        out = self.model(state, self.memdiff_sum, self.memdiff_count)
 
         # Level 1: sample the game action
         action_prob = F.softmax(out['action_logits'], dim=1)
@@ -49,7 +50,9 @@ class Agent(object):
         # the previous option's returns in train.py. They go into the previous step's slot.
         if len(self.options) > 0 and option.item() != self.options[-1].item():
             with torch.no_grad():
-                finished = self.model(state, self.previous_s1, option=self.options[-1])
+                finished = self.model(
+                    state, self.memdiff_sum, self.memdiff_count, option=self.options[-1]
+                )
             self.option_end_values[-1] = finished['value']
             self.option_end_values_intrinsic[-1] = finished['value_intrinsic']
             self.option_end_oracle1[-1] = finished['oracle1_prediction']
@@ -61,10 +64,13 @@ class Agent(object):
         self.eps_len += 1
 
         # Update the memory. It starts again from zero after a lost life.
+        # The option-end forward above sees the same sum and does not replace it.
         if self.done:
-            self.previous_s1 = None
+            self.memdiff_sum = None
+            self.memdiff_count = 0
         else:
-            self.previous_s1 = out['s1']
+            self.memdiff_sum = out['memdiff_sum']
+            self.memdiff_count = out['memdiff_count']
 
         # Store this step
         self.rewards.append(self.reward)
@@ -98,9 +104,11 @@ class Agent(object):
     def action_test(self):
         with torch.no_grad():
             if self.done:
-                self.previous_s1 = None
-            out = self.model(self.state.unsqueeze(0), self.previous_s1)
-            self.previous_s1 = out['s1']
+                self.memdiff_sum = None
+                self.memdiff_count = 0
+            out = self.model(self.state.unsqueeze(0), self.memdiff_sum, self.memdiff_count)
+            self.memdiff_sum = out['memdiff_sum']
+            self.memdiff_count = out['memdiff_count']
             action = out['action_logits'].argmax(dim=1).item()
         next_state, self.reward, self.done, self.info = self.env.step(action)
         self.state = torch.from_numpy(next_state).float()

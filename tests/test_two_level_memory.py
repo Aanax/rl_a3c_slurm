@@ -50,7 +50,8 @@ def make_args(**overrides):
     args = SimpleNamespace(
         experiment_name="unit_test", env="FakeGame", seed=1, total_steps_stop=10**9,
         log_dir="", lr=1e-3, num_steps=8, entropy_coef=0.0,
-        gamma=0.875, gamma_oracle=0.0, num_options=2, gamma2=0.984375, gamma_oracle2=0.75,
+        gamma=0.875, gamma_oracle=0.0, gamma_memory=0.875, num_options=2,
+        gamma2=0.984375, gamma_oracle2=0.75,
         w_restoration_loss=1.0, monitor_s_save_interval=40,
     )
     for key, value in overrides.items():
@@ -107,16 +108,37 @@ class ModelTest(unittest.TestCase):
 
     def test_no_memory_equals_zero_change(self):
         x = frame()
-        s1 = self.net(x, None, option=1)['s1']
+        stored = self.net(x, None, option=1)
         a = self.net(x, None, option=1)
-        b = self.net(x, s1, option=1)   # previous s1 == current s1 -> change is zero
+        # One stored frame equal to the current s1: the weight sum is 1, so memory is zero.
+        b = self.net(x, stored['s1'], stored['memdiff_count'], option=1)
         self.assertTrue(torch.allclose(a['value'], b['value']))
         self.assertTrue(torch.allclose(a['action_logits'], b['action_logits']))
+
+    def test_normalized_memory_divides_by_the_weight_sum(self):
+        s0 = torch.ones(1, 64, 4, 4)
+        s1 = torch.ones(1, 64, 4, 4) * 3
+        s2 = torch.ones(1, 64, 4, 4) * 7
+        gamma = 0.5
+        self.net.gamma_memory = gamma
+
+        norm0, sum0, count0 = self.net._normalized_memory(s0, None, 0)
+        self.assertTrue(torch.all(norm0 == 0))
+        self.assertTrue(torch.equal(sum0, s0))
+        self.assertEqual(count0, 1)
+
+        norm1, sum1, count1 = self.net._normalized_memory(s1, sum0, count0)
+        self.assertTrue(torch.allclose(norm1, s1 - s0))
+        self.assertTrue(torch.allclose(sum1, s1 + gamma * s0))
+        self.assertEqual(count1, 2)
+
+        norm2, _, _ = self.net._normalized_memory(s2, sum1, count1)
+        self.assertTrue(torch.allclose(norm2, s2 - sum1 / (1.0 + gamma)))
 
     def test_memory_changes_level1_but_not_level2(self):
         x = frame()
         a = self.net(x, None, option=0)
-        b = self.net(x, torch.randn(1, 64, 4, 4), option=0)
+        b = self.net(x, torch.randn(1, 64, 4, 4), memdiff_count=4, option=0)
         self.assertFalse(torch.allclose(a['value'], b['value']))
         self.assertFalse(torch.allclose(a['oracle1_prediction'], b['oracle1_prediction']))
         self.assertTrue(torch.allclose(a['option_logits'], b['option_logits']))
@@ -136,12 +158,17 @@ class ModelTest(unittest.TestCase):
         out = self.net(x, None)
         self.assertEqual(out['option'].item(), out['option_logits'].argmax().item())
 
-    def test_memory_gradient_reaches_previous_step(self):
-        x1, x2 = frame(), frame()
+    def test_memory_gradient_reaches_every_stored_frame(self):
+        x1 = frame().requires_grad_(True)
+        x2 = frame().requires_grad_(True)
+        x3 = frame().requires_grad_(True)
         first = self.net(x1, None, option=0)
-        second = self.net(x2, first['s1'], option=0)
-        second['value'].sum().backward()
-        self.assertIsNotNone(self.net.shared_encoder.conv1.weight.grad)
+        second = self.net(x2, first['memdiff_sum'], first['memdiff_count'], option=0)
+        third = self.net(x3, second['memdiff_sum'], second['memdiff_count'], option=0)
+        third['value'].sum().backward()
+        for past in (x1, x2, x3):
+            self.assertIsNotNone(past.grad)
+            self.assertGreater(past.grad.abs().sum().item(), 0.0)
 
 
 class OptionReturnsTest(unittest.TestCase):
@@ -169,11 +196,13 @@ class AgentTest(unittest.TestCase):
         player.state = torch.from_numpy(env.reset()).float()
 
         player.action_train()
-        self.assertIsNotNone(player.previous_s1)
+        self.assertIsNotNone(player.memdiff_sum)
+        self.assertEqual(player.memdiff_count, 1)
         for _ in range(4):
             player.action_train()
         self.assertTrue(player.done)
-        self.assertIsNone(player.previous_s1)
+        self.assertIsNone(player.memdiff_sum)
+        self.assertEqual(player.memdiff_count, 0)
 
         n = len(player.rewards)
         self.assertEqual(n, 5)

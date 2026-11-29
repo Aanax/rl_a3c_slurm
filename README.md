@@ -5,8 +5,8 @@ A3C (Asynchronous Advantage Actor-Critic) on Atari games, CPU only.
 The agent has two levels:
 
 - **Level 2** chooses an *option* (a number `0 … num_options-1`) every step.
-- **Level 1** chooses the *game action* every step. It sees the screen features `s1`,
-  a **memory** (how `s1` changed since the previous step), and the current option.
+- **Level 1** chooses the *game action* every step. Its actor, both critics, and oracle 1 see the screen features `s1`,
+  a **memory** (the normalized difference between `s1` and a discounted sum of earlier `s1`), and the current option.
 
 Each level has an actor, an external critic (game reward), an intrinsic critic (oracle reward)
 and an oracle that guesses how its features will change. Both actors learn from their level's
