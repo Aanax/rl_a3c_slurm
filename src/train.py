@@ -253,7 +253,11 @@ def train(rank, args, shared_model, optimizer, env_conf, frames_total):
                 + restoration_loss
             )
             # Zero in place: the shared model keeps pointing at these gradient tensors.
-            player.model.zero_grad(set_to_none=False)
+            # A manual loop, because the cluster PyTorch has no zero_grad(set_to_none=...).
+            for param in player.model.parameters():
+                if param.grad is not None:
+                    param.grad.detach_()
+                    param.grad.zero_()
             total_loss.backward()
             ensure_shared_grads(player.model, shared_model)
             optimizer.step()

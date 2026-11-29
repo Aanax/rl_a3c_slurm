@@ -62,7 +62,7 @@ def ensure_shared_grads(model, shared_model):
     Each worker process has its own view of the shared model, so this link is
     per worker. It is made once: after that the shared gradients already point
     at this worker's gradient tensors, so the loop stops early. That is why
-    train.py zeroes gradients in place (zero_grad(set_to_none=False)).
+    train.py zeroes gradients in place.
     """
     for param, shared_param in zip(model.parameters(), shared_model.parameters()):
         if shared_param.grad is not None:
