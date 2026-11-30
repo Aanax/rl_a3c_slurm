@@ -580,7 +580,7 @@ class A3CRules2378Oracle(A3CRules2378):
     4. Добавляем память
 
     The decoder reconstructs the input from the encoder feature map or RMSNorm-flattened
-    representation, and the forward returns x_restored for the restoration loss in train.py.
+    representation, and the forward returns x_restored for the restoration loss in oracle_loss.py.
     """
     def __init__(self, num_inputs, action_space, args):
         super(A3CRules2378Oracle, self).__init__(num_inputs, action_space, args)
@@ -873,7 +873,7 @@ class _SplitEncodersMixin:
 class _IntrinsicCriticMixin:
     """Mixin: adds an intrinsic critic head (read from the actor/oracle branch) via a 6th
     forward output. `isinstance(model, _IntrinsicCriticMixin)` is the canonical "has an
-    intrinsic critic" test (used in train.py / player_util.py). The head is sized to the actor
+    intrinsic critic" test (used in the training loops / player_util.py). The head is sized to the actor
     branch flat width, so it works for both split (1024) and no-split concat (2048)."""
     def __init__(self, num_inputs, action_space, args):
         super().__init__(num_inputs, action_space, args)
@@ -917,7 +917,7 @@ class _SharedFeatureDiffMixin:
     branch convs by mode. `prev_shared` is per-worker model state (each train worker holds a
     local model copy), reset to None at episode boundaries (see player_util) so the first frame
     of an episode yields a zero diff. It keeps the graph (no per-step detach), so the diff also
-    backprops through the previous step (within-rollout BPTT); train.py detaches it at the batch
+    backprops through the previous step (within-rollout BPTT); the training loop detaches it at the batch
     boundary so the next batch's first diff doesn't backprop into the freed graph. Declared as a
     class attribute so hasattr(model, 'prev_shared') is True for the reset."""
     prev_shared = None

@@ -179,7 +179,7 @@ class SharedFutureDeltaOracleTest(unittest.TestCase):
         self.assertEqual([state[0, 0, 0, 0].item() for state in agent.shared_states], [1.0, 2.0])
         self.assertEqual(sequence_model.terminal_calls, 0)
 
-        train_path = os.path.join(os.path.dirname(__file__), '..', 'src', 'train.py')
+        train_path = os.path.join(os.path.dirname(__file__), '..', 'src', 'train_one_level.py')
         with open(train_path) as train_file:
             tree = ast.parse(train_file.read())
         bootstrap = next(
@@ -251,14 +251,14 @@ class SharedFutureDeltaOracleTest(unittest.TestCase):
             rewards=[0.0],
         )
         scope = {'F': torch.nn.functional, 'model': model,
-                 'args': SimpleNamespace(gamma_restoration=0.5, relu_g_const=True),
+                 'args': SimpleNamespace(gamma_oracle=0.5, relu_g_const=True),
                  'player': player, 'i': 0, 'G_t': torch.tensor([-99.0])}
         exec(target_block, scope)
         self.assertTrue(torch.equal(scope['G_t'], torch.tensor([-52.5])))
 
         player.model = _LegacyOracleModel()
         scope = {'F': torch.nn.functional, 'model': model,
-                 'args': SimpleNamespace(gamma_restoration=0.5, relu_g_const=False),
+                 'args': SimpleNamespace(gamma_oracle=0.5, relu_g_const=False),
                  'player': player, 'i': 0, 'G_t': torch.tensor([-99.0])}
         exec(target_block, scope)
         self.assertTrue(torch.equal(scope['G_t'], torch.tensor([50.5])))
@@ -266,7 +266,7 @@ class SharedFutureDeltaOracleTest(unittest.TestCase):
         player.states[0] = torch.tensor([1.0])
         player.next_states[0] = torch.tensor([-2.0])
         scope = {'F': torch.nn.functional, 'model': model,
-                 'args': SimpleNamespace(gamma_restoration=0.0, relu_g_const=True),
+                 'args': SimpleNamespace(gamma_oracle=0.0, relu_g_const=True),
                  'player': player, 'i': 0, 'G_t': torch.tensor([0.0])}
         exec(target_block, scope)
         self.assertTrue(torch.equal(scope['G_t'], torch.tensor([-3.0])))

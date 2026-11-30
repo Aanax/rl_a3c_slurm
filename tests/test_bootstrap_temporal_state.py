@@ -16,7 +16,7 @@ class _ActionSpace:
 
 
 def _bootstrap_block():
-    train_path = os.path.join(os.path.dirname(__file__), '..', 'src', 'train.py')
+    train_path = os.path.join(os.path.dirname(__file__), '..', 'src', 'train_one_level.py')
     with open(train_path) as train_file:
         tree = ast.parse(train_file.read())
     bootstrap = next(

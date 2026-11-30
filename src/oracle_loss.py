@@ -33,10 +33,10 @@ def compute_oracle_losses(args, player, R, R_intrinsic, w_intrinsic):
             if isinstance(player.model, model._FutureSharedDiffTargetMixin):
                 if len(player.shared_states) != len(player.rewards) + 1:
                     raise ValueError('shared feature transitions are misaligned')
-                G_t = (G_t * args.gamma_restoration
+                G_t = (G_t * args.gamma_oracle
                        + player.shared_states[i + 1] - player.shared_states[i])
             else:
-                G_t = G_t * args.gamma_restoration + player.next_states[i] - player.states[i]
+                G_t = G_t * args.gamma_oracle + player.next_states[i] - player.states[i]
 
             if getattr(player.model, 'predicts_shared_diff', False):
                 G_const = G_t.detach().view(-1)

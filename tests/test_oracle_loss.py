@@ -56,7 +56,7 @@ class OracleLossTest(unittest.TestCase):
                 )
                 args = SimpleNamespace(
                     gamma=0.5,
-                    gamma_restoration=0.5,
+                    gamma_oracle=0.5,
                     tau=0.5,
                     w_restoration_loss=1.0,
                     relu_g_const=False,
@@ -111,7 +111,7 @@ class OracleLossTest(unittest.TestCase):
                 )
                 args = SimpleNamespace(
                     gamma=0.5,
-                    gamma_restoration=0.5,
+                    gamma_oracle=0.5,
                     tau=1.0,
                     w_restoration_loss=1.0 if restore else 0.0,
                     relu_g_const=False,

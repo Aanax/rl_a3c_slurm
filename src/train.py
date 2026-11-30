@@ -75,9 +75,17 @@ def compute_level2_loss_v2(args, player, i, r2, V2Target, gae2):
 
 
 def train(rank, args, shared_model, optimizer, env_conf, frames_total):
-    if isinstance(shared_model, model.A3CRules2378OracleTwoLevel):
+    two_level_type = getattr(model, 'A3CRules2378OracleTwoLevel', None)
+    if two_level_type is not None and isinstance(shared_model, two_level_type):
         from train_two_level import train as train_two_level
         return train_two_level(rank, args, shared_model, optimizer, env_conf, frames_total)
+    if isinstance(shared_model, (model.Hierarchial, model.Hierarchial_memory, model.Hierarchial_memory_memrelu)):
+        return _train_legacy_hierarchy(rank, args, shared_model, optimizer, env_conf, frames_total)
+    from train_one_level import train as train_one_level
+    return train_one_level(rank, args, shared_model, optimizer, env_conf, frames_total)
+
+
+def _train_legacy_hierarchy(rank, args, shared_model, optimizer, env_conf, frames_total):
     ptitle(f"Train Agent: {rank}")
     gpu_id = args.gpu_ids[rank % len(args.gpu_ids)]
     torch.manual_seed(args.seed + rank)

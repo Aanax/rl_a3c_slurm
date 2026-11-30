@@ -95,11 +95,11 @@ def smoke(token, repo):
     assert all(torch.isfinite(grad).all() for grad in grads)
     assert any(torch.any(grad != 0) for grad in grads)
     print(
-        "PASS {} actor_input_mode={} critic_input_mode={} gamma_restoration={}".format(
+        "PASS {} actor_input_mode={} critic_input_mode={} gamma_oracle={}".format(
             token,
             args.actor_input_mode,
             args.critic_input_mode,
-            args.gamma_restoration,
+            args.gamma_oracle,
         )
     )
 

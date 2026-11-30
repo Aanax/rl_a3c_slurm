@@ -22,7 +22,7 @@ def _args(memory=True):
         hidden_size=1024, use_rmsnorm=False, monitor_s=False,
         actor_input_mode='concat_memdiff' if memory else 'shared',
         critic_input_mode='concat_memdiff' if memory else 'shared',
-        gamma_memory=0.0, gamma=0.9375, gamma_restoration=0.0,
+        gamma_memory=0.0, gamma=0.9375, gamma_oracle=0.0,
         tau=1.0, w_restoration_loss=0.0, relu_g_const=False,
         delta_t_mode='advantage', empirical_distribution_correction=False,
         empirical_distribution_correction_epsilon=0.0, entropy_coef=0.0,
@@ -134,7 +134,7 @@ class DirectCriticAblationsTest(unittest.TestCase):
                 self.assertEqual(agent.eps_len, 2)
 
     def test_actual_training_bootstrap_and_rollout_detach(self):
-        train_path = Path(__file__).resolve().parents[1] / 'src' / 'train.py'
+        train_path = Path(__file__).resolve().parents[1] / 'src' / 'train_one_level.py'
         tree = ast.parse(train_path.read_text())
         detach_blocks = []
         for node in ast.walk(tree):
