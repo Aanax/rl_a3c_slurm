@@ -71,6 +71,7 @@ def parse_args():
     args.experiment_name = c.get('experiment_name')
     args.num_options = c.getint('num_options')
     args.gamma_memory = c.getfloat('gamma_memory')
+    args.gamma_memory2 = c.getfloat('gamma_memory2')
     args.skip_rate = c.getint('skip_rate')
     args.normalization_alpha = c.getfloat('normalization_alpha')
     args.max_episode_length = cli.max_episode_length
@@ -116,6 +117,8 @@ def run_evaluation(net, env, args):
         obs = env.reset()
         memdiff_sum = None
         memdiff_count = 0
+        memdiff_sum2 = None
+        memdiff_count2 = 0
 
         record = {
             'Frames_normalized_orig': [], 'ss': [], 'Q11s': [], 'Q22s': [],
@@ -129,9 +132,17 @@ def run_evaluation(net, env, args):
 
         while not done and step_count < args.max_episode_length:
             with torch.no_grad():
-                out = net(torch.FloatTensor(obs).unsqueeze(0), memdiff_sum, memdiff_count)
+                out = net(
+                    torch.FloatTensor(obs).unsqueeze(0),
+                    memdiff_sum,
+                    memdiff_count,
+                    memdiff_sum2=memdiff_sum2,
+                    memdiff_count2=memdiff_count2,
+                )
             memdiff_sum = out['memdiff_sum']
             memdiff_count = out['memdiff_count']
+            memdiff_sum2 = out['memdiff_sum2']
+            memdiff_count2 = out['memdiff_count2']
             action = out['action_logits'].argmax(dim=1).item()
 
             record['Frames_normalized_orig'].append(obs.copy())

@@ -12,14 +12,16 @@ Each level has four heads:
   intrinsic critic  - how much oracle reward is expected
   oracle            - a guess of how the level's features will change next
 
-Level 1 actor, both level-1 critics, and oracle 1 also see a MEMORY: the
-normalized difference between s1 and a discounted sum of earlier s1. Oracle 2
-does not.
+Each level also sees its own MEMORY: the normalized difference between the
+level's features and a discounted sum of its earlier features. Level 1 memory
+is built from s1. Level 2 memory is built from s2. The actor, both critics,
+and the oracle of that level read it. Level 2 memory is not shown to level 1.
 
 Shapes (for one 80x80 frame):
-  s1      64 x 4 x 4   features of the screen
-  memory  64 x 4 x 4   s1 minus the normalized sum of earlier s1
-  s2      32 x 4 x 4   level-2 features, computed from s1
+  s1       64 x 4 x 4   features of the screen
+  memory   64 x 4 x 4   s1 minus the normalized sum of earlier s1
+  s2       32 x 4 x 4   level-2 features, computed from s1
+  memory2  32 x 4 x 4   s2 minus the normalized sum of earlier s2
 """
 from __future__ import absolute_import
 from __future__ import division
@@ -85,25 +87,28 @@ class EncoderRules234_2(nn.Module):
 
 
 class A3CRules2378OracleTwoLevelMemory(nn.Module):
-    """Two-level oracle agent with a normalized memory of past s1 on level 1.
+    """Two-level oracle agent with a normalized memory on each level.
 
     Args:
         num_inputs: Number of screen channels (1).
         action_space: Game action space. Uses ``action_space.n``.
-        args: Run config. Reads ``num_options`` and ``gamma_memory``.
+        args: Run config. Reads ``num_options``, ``gamma_memory``, and
+            ``gamma_memory2``.
     """
 
     def __init__(self, num_inputs, action_space, args):
         super(A3CRules2378OracleTwoLevelMemory, self).__init__()
         self.num_options = args.num_options
         self.gamma_memory = args.gamma_memory
+        self.gamma_memory2 = args.gamma_memory2
         num_actions = action_space.n
 
         s1_channels = 64
         level1_channels = s1_channels * 2          # s1 and memory side by side
         level1_size = level1_channels * 4 * 4      # 2048 numbers
         s2_channels = 32
-        s2_size = s2_channels * 4 * 4              # 512 numbers
+        level2_channels = s2_channels * 2          # s2 and memory2 side by side
+        level2_size = level2_channels * 4 * 4      # 1024 numbers
 
         # Encoders
         self.shared_encoder = EncoderRules234(num_inputs)
@@ -115,11 +120,11 @@ class A3CRules2378OracleTwoLevelMemory(nn.Module):
         self.critic_linear_intrinsic = nn.Linear(level1_size + self.num_options, 1)
         self.oracle1_head = nn.Conv2d(level1_channels + self.num_options, s1_channels, kernel_size=1)
 
-        # Level 2 heads. They do not see the option: they choose it.
-        self.actor_linear2 = nn.Linear(s2_size, self.num_options)
-        self.critic_linear2 = nn.Linear(s2_size, 1)
-        self.critic_linear_intrinsic2 = nn.Linear(s2_size, 1)
-        self.oracle2_head = nn.Conv2d(s2_channels, s2_channels, kernel_size=1)
+        # Level 2 heads read s2 and memory2. They do not see the option: they choose it.
+        self.actor_linear2 = nn.Linear(level2_size, self.num_options)
+        self.critic_linear2 = nn.Linear(level2_size, 1)
+        self.critic_linear_intrinsic2 = nn.Linear(level2_size, 1)
+        self.oracle2_head = nn.Conv2d(level2_channels, s2_channels, kernel_size=1)
 
         init_linear(self.actor_linear, 0.01)
         init_linear(self.critic_linear, 1.0)
@@ -132,33 +137,37 @@ class A3CRules2378OracleTwoLevelMemory(nn.Module):
 
         self.train()
 
-    def _normalized_memory(self, s1, memdiff_sum, memdiff_count):
+    def _normalized_memory(self, features, memdiff_sum, memdiff_count, gamma=None):
         """Normalized memory channel, and the sum to carry to the next step.
 
         Args:
-            s1: Current level-1 features, shape ``[1, 64, 4, 4]``.
-            memdiff_sum: Weighted sum of earlier ``s1``, or None when memory is empty.
+            features: Current features, shape ``[1, C, 4, 4]``.
+            memdiff_sum: Weighted sum of earlier features, or None when memory is empty.
             memdiff_count: How many frames are already stored in ``memdiff_sum``.
+            gamma: Discount of this memory. Defaults to ``gamma_memory``.
 
         Returns:
-            ``(normalized, new_sum, new_count)``. ``new_sum`` includes ``s1``.
+            ``(normalized, new_sum, new_count)``. ``new_sum`` includes ``features``.
         """
+        if gamma is None:
+            gamma = self.gamma_memory
         if memdiff_sum is None or memdiff_count == 0:
-            normalized = torch.zeros_like(s1)
-        elif self.gamma_memory == 1.0:
-            normalized = s1 - memdiff_sum / memdiff_count
+            normalized = torch.zeros_like(features)
+        elif gamma == 1.0:
+            normalized = features - memdiff_sum / memdiff_count
         else:
             # Divide by 1 + γ + ... + γ^{n-1}, the weights actually stored in the sum.
-            weight = (1.0 - self.gamma_memory) / (1.0 - self.gamma_memory ** memdiff_count)
-            normalized = s1 - memdiff_sum * weight
+            weight = (1.0 - gamma) / (1.0 - gamma ** memdiff_count)
+            normalized = features - memdiff_sum * weight
 
         if memdiff_sum is None:
-            new_sum = s1
+            new_sum = features
         else:
-            new_sum = s1 + self.gamma_memory * memdiff_sum
+            new_sum = features + gamma * memdiff_sum
         return normalized, new_sum, memdiff_count + 1
 
-    def forward(self, state, memdiff_sum=None, memdiff_count=0, option=None):
+    def forward(self, state, memdiff_sum=None, memdiff_count=0, option=None,
+                memdiff_sum2=None, memdiff_count2=0):
         """Run both levels on one screen.
 
         Args:
@@ -167,23 +176,30 @@ class A3CRules2378OracleTwoLevelMemory(nn.Module):
             memdiff_count: How many frames are already stored in ``memdiff_sum``.
             option: Option to use. When None the model chooses it: sampled while
                 training, the most likely one in ``eval()`` mode.
+            memdiff_sum2: Weighted sum of earlier ``s2``, or None when level-2
+                memory is empty.
+            memdiff_count2: How many frames are already stored in ``memdiff_sum2``.
 
         Returns:
             Dict with every output, see the end of this function.
         """
         s1 = self.shared_encoder(state)
-
-        normalized, new_sum, new_count = self._normalized_memory(s1, memdiff_sum, memdiff_count)
+        normalized, new_sum, new_count = self._normalized_memory(
+            s1, memdiff_sum, memdiff_count, self.gamma_memory
+        )
         level1_input = torch.cat([s1, normalized], dim=1)
         level1_flat = level1_input.reshape(1, -1)
 
-        # Level 2: features, heads, and oracle 2
         s2 = self.level2_encoder(s1)
-        s2_flat = s2.reshape(1, -1)
-        option_logits = self.actor_linear2(s2_flat)
-        value2 = self.critic_linear2(s2_flat)
-        value_intrinsic2 = self.critic_linear_intrinsic2(s2_flat)
-        oracle2_prediction = self.oracle2_head(s2)
+        normalized2, new_sum2, new_count2 = self._normalized_memory(
+            s2, memdiff_sum2, memdiff_count2, self.gamma_memory2
+        )
+        level2_input = torch.cat([s2, normalized2], dim=1)
+        level2_flat = level2_input.reshape(1, -1)
+        option_logits = self.actor_linear2(level2_flat)
+        value2 = self.critic_linear2(level2_flat)
+        value_intrinsic2 = self.critic_linear_intrinsic2(level2_flat)
+        oracle2_prediction = self.oracle2_head(level2_input)
 
         # Choose the option, then write it as a one-hot vector: [0, 1, 0, 0, ...]
         if option is None:
@@ -223,4 +239,6 @@ class A3CRules2378OracleTwoLevelMemory(nn.Module):
             # memory carried to the next real step; auxiliary forwards can ignore it
             'memdiff_sum': new_sum,
             'memdiff_count': new_count,
+            'memdiff_sum2': new_sum2,
+            'memdiff_count2': new_count2,
         }

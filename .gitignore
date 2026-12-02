@@ -3,6 +3,7 @@
 .ipynb_checkpoints
 __pycache__
 plot_trainings.ipynb
+demo_input_frames.ipynb
 latest_runs*
 TODO.md
 *.txt

@@ -54,6 +54,7 @@ args.gamma_memory = c.getfloat('gamma_memory')
 args.num_options = c.getint('num_options')
 args.gamma2 = c.getfloat('gamma2')
 args.gamma_oracle2 = c.getfloat('gamma_oracle2')
+args.gamma_memory2 = c.getfloat('gamma_memory2')
 # Oracle loss weight
 args.w_restoration_loss = c.getfloat('w_restoration_loss')
 # Monitoring

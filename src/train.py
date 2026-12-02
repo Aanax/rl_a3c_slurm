@@ -17,6 +17,10 @@ What each part of the model learns from:
   Level 1 actor             level-1 intrinsic advantage
   Level 2 actor             level-2 intrinsic advantage
   Oracle losses are weighted by the external advantages.
+
+  Options specialize on neas-sighted rewards. only one option participates in reward obtaining. 
+  second delta is a delta for macro action. tracing options are supported by same deltas - forming option specialization.
+  (need to try different gammas like 10-100 )
 """
 from __future__ import division
 import os
@@ -116,10 +120,8 @@ def train(rank, args, shared_model, optimizer, env_conf, frames_total):
                 oracle2_target = torch.zeros_like(player.oracle2_predictions[-1])
             else:
                 # Keep the option that played last: it has not ended yet.
-                tail = player.model(
+                tail = player._forward(
                     player.state.unsqueeze(0),
-                    player.memdiff_sum,
-                    player.memdiff_count,
                     option=player.options[-1],
                 )
                 value_tail = tail['value'].detach()
@@ -262,9 +264,9 @@ def train(rank, args, shared_model, optimizer, env_conf, frames_total):
             ensure_shared_grads(player.model, shared_model)
             optimizer.step()
 
-            # The memory keeps gradients inside one batch only.
-            if player.memdiff_sum is not None:
-                player.memdiff_sum = player.memdiff_sum.detach()
+            # Memory lives inside this batch only. The next batch starts empty,
+            # whether the life ended here or the game is still going.
+            player._clear_memory()
 
             # ---------------------------------------------------------------
             # 5. Logs
