@@ -1,0 +1,70 @@
+# Запуск rl_a3c_slurm на kiae
+
+Вычисления и проверки environment выполняются на `kiae`; локально допустима
+подготовка исходников и документации. Этот файл описывает запуск через общий
+helper, а не разрешает новый исследовательский запуск. До submit нужны согласованные
+протокол, ресурсы/бюджет, независимое review точных версий и свежие целевые проверки.
+
+## Входы и параметры
+
+Для нового эксперимента использовать один идентификатор `X` в config,
+`experiment_name`, snapshot, generated Slurm script, логах и receipt.
+Подготовить `configs/run_config_X.ini` и использовать общий
+`slurm_scripts/parallel_from_config.py`; отдельный parallel launcher не создавать.
+
+В `[slurm]` явно задать `partition`, `time`, `cpus_per_task`; не угадывать
+ресурсы по workers или старому шаблону. `mem` необязателен. Для GPU явно задать
+`gres = gpu:COUNT` или `gpu:TYPE:COUNT`, покрывающий наибольший локальный индекс
+из `[DEFAULT] gpu_ids`. Training-параметры остаются в `[DEFAULT]`.
+
+Conda environment передавать отдельно через `--env`: имя или абсолютный prefix.
+Prefix с пробелами заключать в shell quotes. Не путать его с Atari `[DEFAULT] env`
+и не зашивать environment в INI или generated script.
+
+## Подготовка и submit
+
+```bash
+python3 slurm_scripts/parallel_from_config.py configs/run_config_X.ini --env goarl_old --runs 10
+```
+
+Без `--submit` helper только генерирует и проверяет shell syntax одного файла
+`slurm_scripts/our/run_from_config_X.sh`. Он не создаёт runtime workdirs, log links
+или receipt. Повторно использовать существующий script можно только при
+byte-identical content; изменённый файл не перезаписывается.
+
+После разрешения запуска указать config внутри проверенного immutable
+`rl_a3c_slurm_runs/X` snapshot и повторить команду с `--submit`. Helper не создаёт
+и не развёртывает code snapshot. Сверить точные hashes source/config/env JSON,
+включая dirty/untracked содержимое: одного Git HEAD недостаточно. Generated job
+проверяет эти inputs перед обучением и вызывает `src/main.py CONFIG_PATH RUN_ID`.
+Не запускать direct sbatch или ad hoc loops вместо общего helper.
+
+`--runs` задаёт 1–10 независимых jobs, а не workers внутри job. Seeds/workers
+не меняются при повторении: положительный seed фиксирован, parallel_id не является
+seed offset. Для seed sweep нужен отдельно согласованный mapping run → seed → config.
+
+## Runtime outputs и receipts
+
+Submit создаёт изолированные `run_workdirs/<run_id>` с `logs/<X>`,
+`trained_models`, `mytask_logs` и symlink `configs` на snapshot. Canonical reward logs
+связаны с этими workdirs. Это runtime outputs, не дополнительные launch inputs.
+
+Receipt `run_ids_X.txt` сохраняет точные raw ответы `sbatch --parsable`, включая
+`;cluster`. Проверять отсутствие receipt, workdirs и canonical logs, включая
+symlinks; не переиспользовать X с существующими outputs. При partial failure или
+непонятном ответе scheduler сохранить receipt, проверить фактические job IDs/status
+и не повторять submit вслепую, не удалять guards и не угадывать IDs.
+
+Status/logs/cancel разрешать по точным IDs и cluster mapping текущего receipt.
+Старый `batch_cancel.py` пропускает suffixed IDs и не является универсальным parser.
+Состояние R само по себе не подтверждает здоровье: проверить прогресс episode/reward
+и отсутствие worker tracebacks в соответствующих logs.
+
+## Исходники и результаты
+
+Синхронизировать только проверенные source/config/scripts, без `--delete`, сохраняя
+независимые remote edits. Не переносить cluster-generated logs/checkpoints/results
+на laptop и не заливать их обратно. После submit code/config snapshot не изменять; исправленный
+запуск получает новый X. Исторические launcher/config/snapshot сохранять как evidence.
+Commit/push, deployment и дополнительные запуски не следуют автоматически из просьбы
+подготовить config или generated script.
