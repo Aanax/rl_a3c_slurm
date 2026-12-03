@@ -188,15 +188,16 @@ def get_mean_interpolated_stats_df(logs_folder, target_value = "reward_mean_10",
     print("num of logs in folder ", len(listdir), flush=True)
     
     for logname in listdir:
-        if True:#logname.endswith("log"):
+        if "log" in logname:
             log_len = get_log_len(logs_folder+logname)
             if verbose==2:
                 print("log_len ",log_len)
             if log_len<min_len:
                 min_len = log_len
+            last_log_logname = logname
     if verbose==2:
         print("Minimal log len",min_len)
-    offset = get_log_offset(logs_folder+logname)
+    offset = get_log_offset(logs_folder+last_log_logname)
     min_len -= offset
     if verbose==2:
         print("So final min_len is", min_len)
@@ -204,28 +205,29 @@ def get_mean_interpolated_stats_df(logs_folder, target_value = "reward_mean_10",
     max_num_frames = np.inf
     min_num_frames = np.inf
     for logname in listdir:
-        if True:
-            log_df = get_log_df(logs_folder+logname).drop(["server_time"],axis=1) #[:min_len]
-            if verbose==2:
-                print("Got log df len ",len(log_df))
-            
-            list_frames = list(log_df["frames_total"])
-            last_num_frames = list_frames[-1]
-            
-            if last_num_frames >=min_frames_in_log_to_use_it:
-                dfs.append(log_df)
-            else:
-                continue
-            if verbose==2:
-                print("Got last framenum ", last_num_frames)
-            first_num_frames = list_frames[0]
-            if verbose==2:
-                print("Got first framenum ", first_num_frames)
-            if last_num_frames<max_num_frames:
-                max_num_frames = last_num_frames
-            if first_num_frames<min_num_frames:
-                min_num_frames = first_num_frames
-            interp_funcs.append(interp1d(list_frames, list(log_df[target_value].fillna(default_r)),fill_value="extrapolate"))
+        if "log" in logname:
+            if True:
+                log_df = get_log_df(logs_folder+logname).drop(["server_time"],axis=1) #[:min_len]
+                if verbose==2:
+                    print("Got log df len ",len(log_df))
+
+                list_frames = list(log_df["frames_total"])
+                last_num_frames = list_frames[-1]
+
+                if last_num_frames >=min_frames_in_log_to_use_it:
+                    dfs.append(log_df)
+                else:
+                    continue
+                if verbose==2:
+                    print("Got last framenum ", last_num_frames)
+                first_num_frames = list_frames[0]
+                if verbose==2:
+                    print("Got first framenum ", first_num_frames)
+                if last_num_frames<max_num_frames:
+                    max_num_frames = last_num_frames
+                if first_num_frames<min_num_frames:
+                    min_num_frames = first_num_frames
+                interp_funcs.append(interp1d(list_frames, list(log_df[target_value].fillna(default_r)),fill_value="extrapolate"))
     #print(interp_funcs[0]._check_bounds(0))
     
 #     #get original stds ### THEY DONT MATCH BY X! ASYNC. DIFFERENT TIMES
@@ -311,3 +313,308 @@ def draw_meanIntep_and_runs(mean, runs, new_x, n_tests = 500, col = "red", alpha
     plt.xlabel('frames_total', fontsize=22)
     plt.ylabel('mean_reward_10', fontsize=22)
     return ax
+
+def draw_meanIntep_with_colored_runs(mean, runs, new_x, n_tests=None, 
+                                     colormap='rainbow', alpha=0.7, 
+                                     ax=None, label="mean", linestyle='solid',
+                                     linewidth_mean=3, linewidth_runs=2,
+                                     randomize_colors=False, seed=None):
+    """
+    Draw interpolated mean and individual runs with unique colors.
+    
+    Parameters:
+    -----------
+    mean : array-like
+        Mean values to plot
+    runs : list of array-like
+        List of individual runs
+    new_x : array-like
+        X values (typically frames_total)
+    n_tests : int or None
+        Number of points to plot (if None, plot all)
+    colormap : str or matplotlib colormap
+        Colormap to use for individual runs
+        Options: 'rainbow', 'viridis', 'plasma', 'tab10', 'Set3', etc.
+    alpha : float
+        Transparency for individual runs
+    ax : matplotlib axis or None
+        Axis to plot on
+    label : str
+        Label for the mean line
+    linestyle : str
+        Line style for mean and runs
+    linewidth_mean : float
+        Line width for mean
+    linewidth_runs : float
+        Line width for individual runs
+    randomize_colors : bool
+        If True, randomize color order
+    seed : int or None
+        Random seed for reproducibility
+    
+    Returns:
+    --------
+    matplotlib axis
+    """
+    
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from matplotlib.cm import get_cmap
+    
+    # Limit number of points if specified
+    if n_tests is not None:
+        indices = np.linspace(0, len(new_x)-1, min(n_tests, len(new_x)), dtype=int)
+        new_x_plot = new_x[indices]
+        mean_plot = mean[indices]
+        runs_plot = [run[indices] for run in runs]
+    else:
+        new_x_plot = new_x
+        mean_plot = mean
+        runs_plot = runs
+    
+    # Create figure if no axis provided
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(15, 8))
+    
+    # Get colormap
+    if isinstance(colormap, str):
+        cmap = get_cmap(colormap)
+    else:
+        cmap = colormap
+    
+    # Generate colors for each run
+    n_runs = len(runs_plot)
+    
+    if colormap in ['tab10', 'tab20', 'Set1', 'Set2', 'Set3']:
+        # For discrete colormaps
+        colors = [cmap(i % cmap.N) for i in range(n_runs)]
+    else:
+        # For continuous colormaps
+        color_indices = np.linspace(0, 1, n_runs)
+        if randomize_colors and seed is not None:
+            np.random.seed(seed)
+            np.random.shuffle(color_indices)
+        elif randomize_colors:
+            np.random.shuffle(color_indices)
+        colors = [cmap(idx) for idx in color_indices]
+    
+    # Plot individual runs with unique colors
+    for i, (run, color) in enumerate(zip(runs_plot, colors)):
+        ax.plot(new_x_plot, run, 
+                lw=linewidth_runs, 
+                alpha=alpha, 
+                color=color, 
+                label=f'Run {i+1}' if n_runs <= 10 else '_nolegend_',
+                linestyle=linestyle)
+    
+    # Plot mean with bold black line
+    ax.plot(new_x_plot, mean_plot, 
+            lw=linewidth_mean, 
+            color='black', 
+            label=label,
+            linestyle=linestyle)
+    
+    # Add legend if we have few runs
+    if n_runs <= 10:
+        ax.legend(fontsize=12, loc='best')
+    
+    # Labels
+    ax.set_xlabel('frames_total', fontsize=14)
+    ax.set_ylabel('mean_reward_10', fontsize=14)
+    ax.grid(True, alpha=0.3)
+    
+    return ax
+
+
+def load_monitor_losses(losses_dir):
+    """Load monitored loss CSVs (losses_rank*.csv) into a dict {rank: DataFrame}."""
+    import glob
+    import re
+
+    csv_paths = sorted(glob.glob(os.path.join(losses_dir, "losses_rank*.csv")))
+    losses_by_rank = {}
+    for path in csv_paths:
+        match = re.search(r"losses_rank(\d+)\.csv$", os.path.basename(path))
+        if match is None:
+            continue
+        rank = int(match.group(1))
+        losses_by_rank[rank] = pd.read_csv(path)
+    return losses_by_rank
+
+
+def plot_monitor_losses(losses_dir, aggregate="mean", figsize=(15, 30), n_cols=1, scale=None, skip_losses=None):
+    """
+    Plot monitor losses saved by train.py when args.monitor_losses=True.
+    Expected files: losses_rank*.csv with columns:
+    batch_num, policy_loss, value_loss, kld_loss, restoration_loss.
+    """
+    losses_by_rank = load_monitor_losses(losses_dir)
+    if not losses_by_rank:
+        raise FileNotFoundError(f"No losses_rank*.csv found in: {losses_dir}")
+
+    # Infer loss columns from CSV header and skip the first index-like column.
+    first_df = next(iter(losses_by_rank.values()))
+    skip_set = set(skip_losses or [])
+    loss_cols = [
+        c for c in first_df.columns
+        if c not in ("batch_num", "Unnamed: 0") and c not in skip_set
+    ]
+    if not loss_cols:
+        raise ValueError("No loss columns found in monitor-loss CSV files.")
+
+    n_rows = int(np.ceil(len(loss_cols) / n_cols))
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=figsize, sharex=True)
+    axes = axes.flatten()
+
+    if aggregate is None:
+        for rank, df in sorted(losses_by_rank.items()):
+            for ax, col in zip(axes, loss_cols):
+                if col in df.columns:
+                    ax.plot(df["batch_num"], df[col], alpha=0.8, label=f"rank {rank}")
+        for ax in axes:
+            ax.legend()
+    else:
+        agg = aggregate.lower()
+        for ax, col in zip(axes, loss_cols):
+            merged = None
+            for rank, df in sorted(losses_by_rank.items()):
+                if col not in df.columns:
+                    continue
+                tmp = df[["batch_num", col]].copy()
+                tmp["batch_num"] = pd.to_numeric(tmp["batch_num"], errors="coerce")
+                tmp[col] = pd.to_numeric(tmp[col], errors="coerce")
+                tmp = tmp.dropna()
+                # If duplicate batch_num exists inside one rank, average first.
+                s = tmp.groupby("batch_num", as_index=True)[col].mean()
+                s.name = f"rank_{rank}"
+                if merged is None:
+                    merged = s.to_frame()
+                else:
+                    # Use intersection so each aggregated point uses all ranks.
+                    merged = merged.join(s, how="inner")
+            if merged is None or merged.empty:
+                continue
+            merged = merged.sort_index()
+            if agg == "median":
+                y = merged.median(axis=1).values
+                label = "median across ranks"
+            else:
+                y = merged.mean(axis=1).values
+                label = "mean across ranks"
+            x = merged.index.values
+            ax.plot(x, y, label=label)
+            ax.legend()
+
+    for ax, col in zip(axes, loss_cols):
+        ax.set_title(col)
+        if scale:
+            ax.set_yscale(scale)
+        ax.grid(alpha=0.3)
+    for ax in axes[len(loss_cols):]:
+        ax.axis("off")
+    axes[-1].set_xlabel("batch_num")
+    axes[-2].set_xlabel("batch_num")
+    fig.tight_layout()
+    return fig, axes
+
+
+def load_monitor_cosines(cosines_dir):
+    """Load cosine CSVs (cosine_const_rank*.csv) into dict {rank: DataFrame}."""
+    import glob
+    import re
+
+    csv_paths = sorted(glob.glob(os.path.join(cosines_dir, "cosine_const_rank*.csv")))
+    cosines_by_rank = {}
+    for path in csv_paths:
+        match = re.search(r"cosine_const_rank(\d+)\.csv$", os.path.basename(path))
+        if match is None:
+            continue
+        rank = int(match.group(1))
+        cosines_by_rank[rank] = pd.read_csv(path)
+    return cosines_by_rank
+
+
+def plot_monitor_cosines(
+    cosines_dir,
+    aggregate="mean",
+    figsize=(12, 4),
+    scale=None,
+    last_batch_only=False,
+    ranks_to_plot=None,
+):
+    """
+    Plot cosine_const logs saved by train.py when monitor_cosine_const=True.
+    Expected columns: batch_num, step_idx, cosine_const.
+    If last_batch_only=True, keep only the maximum batch_num before plotting.
+    If ranks_to_plot is set, plot only that rank id.
+    """
+    cosines_by_rank = load_monitor_cosines(cosines_dir)
+    if not cosines_by_rank:
+        raise FileNotFoundError(f"No cosine_const_rank*.csv found in: {cosines_dir}")
+    if ranks_to_plot is not None:
+        rank_id = int(ranks_to_plot)
+        try:
+            rank_items = [(rank_id, cosines_by_rank[rank_id])]
+        except KeyError:
+            available_ranks = [rank for rank, _ in sorted(cosines_by_rank.items())]
+            raise ValueError(
+                f"Rank {rank_id} not found. Available ranks: {available_ranks}"
+            )
+    else:
+        rank_items = sorted(cosines_by_rank.items())
+
+    fig, ax = plt.subplots(1, 1, figsize=figsize)
+
+    if aggregate is None:
+        for rank, df in rank_items:
+            tmp = df[["batch_num", "step_idx", "cosine_const"]].copy()
+            tmp["batch_num"] = pd.to_numeric(tmp["batch_num"], errors="coerce")
+            tmp["step_idx"] = pd.to_numeric(tmp["step_idx"], errors="coerce")
+            tmp["cosine_const"] = pd.to_numeric(tmp["cosine_const"], errors="coerce")
+            tmp = tmp.dropna().reset_index(drop=True)
+            if last_batch_only:
+                if tmp.empty:
+                    continue
+                tmp = tmp[tmp["batch_num"] == tmp["batch_num"].max()].reset_index(drop=True)
+            x = np.arange(len(tmp))
+            ax.plot(x, tmp["cosine_const"].values, alpha=0.8, label=f"rank {rank}")
+        ax.legend()
+    else:
+        agg = aggregate.lower()
+        merged = None
+        for rank, df in rank_items:
+            tmp = df[["batch_num", "step_idx", "cosine_const"]].copy()
+            tmp["batch_num"] = pd.to_numeric(tmp["batch_num"], errors="coerce")
+            tmp["step_idx"] = pd.to_numeric(tmp["step_idx"], errors="coerce")
+            tmp["cosine_const"] = pd.to_numeric(tmp["cosine_const"], errors="coerce")
+            tmp = tmp.dropna()
+            if last_batch_only:
+                if tmp.empty:
+                    continue
+                tmp = tmp[tmp["batch_num"] == tmp["batch_num"].max()]
+            s = tmp.groupby(["batch_num", "step_idx"], as_index=True)["cosine_const"].mean()
+            s.name = f"rank_{rank}"
+            if merged is None:
+                merged = s.to_frame()
+            else:
+                merged = merged.join(s, how="inner")
+        if merged is None or merged.empty:
+            raise ValueError("No overlapping (batch_num, step_idx) points across ranks.")
+        merged = merged.sort_index()
+        if agg == "median":
+            y = merged.median(axis=1).values
+            label = "median across ranks"
+        else:
+            y = merged.mean(axis=1).values
+            label = "mean across ranks"
+        x = np.arange(len(y))
+        ax.plot(x, y, label=label)
+        ax.legend()
+
+    ax.set_title("cosine_const")
+    if scale:
+        ax.set_yscale(scale)
+    ax.set_xlabel("step_in_plot" if last_batch_only else "global_step")
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    return fig, ax

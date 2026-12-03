@@ -4,8 +4,8 @@
 #SBATCH -e /s/ls4/users/aamore/rl_a3c_pytorch/logs/%j.err
 #SBATCH -t 72:00:00
 #SBATCH --cpus-per-task=4
-#SBATCH --gres=gpu:1
-#SBATCH -p hpc4-el7-gpu-3d
+#SBATCH --gres=gpu:2
+#SBATCH -p hpc5-el7-gpu-3d
 
 export CUDA_HOME=/s/ls4/sw/cuda/10.2/
 export LD_LIBRARY_PATH="/s/ls4/sw/cuda/10.2/lib64:$LD_LIBRARY_PATH"
@@ -20,5 +20,4 @@ conda activate pytorch_rl
 echo "ACTIVATED"
 
 param=$1
-python /s/ls4/users/aamore/rl_a3c_pytorch/src/main.py /s/ls4/users/aamore/rl_a3c_pytorch/configs/run_config_our2.ini ${param} | tee mytask_logs/mytask.log."$SLURM_JOBID"
-
+python /s/ls4/users/aamore/rl_a3c_pytorch/src/main.py /s/ls4/users/aamore/rl_a3c_pytorch/configs/run_config_oracle_two_level_memory_h8_h64_n2.ini ${param} | tee mytask_logs/mytask.log."$SLURM_JOBID"
