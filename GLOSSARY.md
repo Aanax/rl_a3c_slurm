@@ -4,7 +4,7 @@
 
 ## Конфигурация обучения
 
-Источник: [src/main.py](src/main.py), [src/train.py](src/train.py), [src/oracle_loss.py](src/oracle_loss.py).
+Источник: [src/main.py](src/main.py), [src/train.py](src/train.py), [src/loss/one_level.py](src/loss/one_level.py).
 
 | Переменная | Смысл | Fallback и особенности |
 |---|---|---|
@@ -34,7 +34,7 @@
 
 ## Среда, модель и запуск
 
-Источник: [src/main.py](src/main.py), [src/environment.py](src/environment.py), [src/model.py](src/model.py), [src/test.py](src/test.py).
+Источник: [src/main.py](src/main.py), [src/environment.py](src/environment.py), [src/model/__init__.py](src/model/__init__.py), [src/test.py](src/test.py).
 
 | Переменная | Смысл | Fallback и особенности |
 |---|---|---|
@@ -45,7 +45,7 @@
 | `skip_rate` | Повтор действия в `MaxAndSkipEnv` для имён с `NoFrameskip`. | `4` |
 | `input_normalization_class` | Имя класса обёртки обработки наблюдения. | `NormalizedEnv`; разные классы могут выдавать кадр, разность или их конкатенацию. |
 | `normalization_alpha` | Коэффициент экспоненциальной статистики некоторых обёрток нормализации. | `0.9999`; обычный `NormalizedEnv` нормализует каждый кадр отдельно. |
-| `model_type` | Имя класса модели, получаемого через `getattr(model, ...)`. | `A3Clstm`; возможность использования конкретного имени зависит от наличия класса в `src/model.py`. |
+| `model_type` | Имя класса модели, получаемого через `getattr(model, ...)`. | `A3Clstm`; возможность использования конкретного имени зависит от наличия класса в `src/model/__init__.py`. |
 | `hidden_size` | Ширина скрытого слоя/состояния в моделях, использующих её. | `512`; актуальность зависит от класса модели. |
 | `gpu_ids` | Список идентификаторов GPU для процессов. | `-1` означает CPU; worker выбирает элемент по `rank % len(gpu_ids)`, test — последний. |
 | `experiment_name` | Имя эксперимента для путей логов и артефактов. | `unnamed_experiment` |
@@ -65,7 +65,7 @@
 
 ## Данные rollout и выходы модели
 
-Источник: [src/player_util.py](src/player_util.py), [src/model.py](src/model.py), [src/train.py](src/train.py).
+Источник: [src/player_util.py](src/player_util.py), [src/model/__init__.py](src/model/__init__.py), [src/train.py](src/train.py).
 
 | Переменная | Смысл | Детали |
 |---|---|---|
@@ -90,7 +90,7 @@
 
 ## Признаки, память и маршрутизация
 
-Источник: [src/model.py](src/model.py).
+Источник: [src/model/__init__.py](src/model/__init__.py).
 
 | Переменная | Смысл | Детали |
 |---|---|---|
@@ -111,7 +111,7 @@
 
 ## Потери и целевые величины
 
-Источник: [src/oracle_loss.py](src/oracle_loss.py), [src/train.py](src/train.py).
+Источник: [src/loss/one_level.py](src/loss/one_level.py), [src/train.py](src/train.py).
 
 | Переменная | Смысл | Расчёт и условия |
 |---|---|---|

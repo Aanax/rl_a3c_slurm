@@ -51,7 +51,7 @@ sys.path.insert(0, _SRC_DIR)
 
 import model as model_module
 from environment import atari_env
-from player_util import Agent
+from agent import LegacyAgent as Agent
 
 
 def parse_args():
@@ -199,6 +199,7 @@ def run_evaluation(net, env, args):
         # Reset environment and model memory
         obs = env.reset()
         _reset_model_memory(net)
+        memory_state = {}
         
         # Initialize tracking lists
         frames_normalized_orig = []
@@ -228,31 +229,34 @@ def run_evaluation(net, env, args):
             
             # Forward pass through model
             with torch.no_grad():
-                model_output = net(obs_t, torch.zeros(1), torch.zeros(1))
+                if isinstance(net, (model_module.Hierarchial, model_module.Hierarchial_memory,
+                                    model_module.Hierarchial_memory_memrelu)):
+                    model_output = net(obs_t, torch.zeros(1), torch.zeros(1))
+                else:
+                    model_output = net(obs_t, torch.zeros(1), torch.zeros(1), memory_state=memory_state)
             
             # Parse model output: (V1, a1, hx, cx, None, None, V2, a2_logits)
-            V1 = model_output[0]
-            a1_logits = model_output[1]
             V2 = None
             a2_logits = None
             x_restored = None
             option_index = None
             V_intrinsic = None
             V_intrinsic2 = None
-            if two_level_type is not None and isinstance(net, two_level_type):
-                V2 = model_output[6]
-                a2_logits = model_output[7]
-                option_index = model_output[8]
-                V_intrinsic = model_output[5]
-                V_intrinsic2 = model_output[9]
-            elif isinstance(net, oracle_types):
-                x_restored = model_output[4]
-                if isinstance(net, (model_module.A3CRules2378OracleIntrinsicCritic,
-                                    model_module.A3CRules2378OracleFCIntrinsicCritic,
-                                    model_module._IntrinsicCriticMixin)):
-                    V_intrinsic = model_output[5]
+            if isinstance(model_output, dict):
+                memory_state = model_output['memory_state']
+                V1 = model_output['value']
+                a1_logits = model_output['action_logits']
+                V_intrinsic = model_output['value_intrinsic']
+                if two_level_type is not None and isinstance(net, two_level_type):
+                    V2 = model_output['value2']
+                    a2_logits = model_output['option_logits']
+                    option_index = model_output['option']
+                    V_intrinsic2 = model_output['value_intrinsic2']
+                else:
+                    x_restored = model_output['oracle1_prediction']
             else:
-                # Default: treat non-oracle models as hierarchical-style outputs.
+                V1 = model_output[0]
+                a1_logits = model_output[1]
                 V2 = model_output[6]
                 a2_logits = model_output[7]
             

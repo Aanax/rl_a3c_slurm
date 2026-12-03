@@ -2,7 +2,7 @@ from pathlib import Path
 
 
 def main():
-    source = (Path(__file__).resolve().parents[1] / 'src' / 'oracle_loss.py').read_text()
+    source = (Path(__file__).resolve().parents[1] / 'src' / 'loss' / 'one_level.py').read_text()
 
     assert 'def compute_delta_t(' not in source
     assert 'def compute_delta_t_signals(' not in source

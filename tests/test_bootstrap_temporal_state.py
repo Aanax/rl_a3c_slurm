@@ -16,7 +16,7 @@ class _ActionSpace:
 
 
 def _bootstrap_block():
-    train_path = os.path.join(os.path.dirname(__file__), '..', 'src', 'train_one_level.py')
+    train_path = os.path.join(os.path.dirname(__file__), '..', 'src', 'trainer', 'one_level.py')
     with open(train_path) as train_file:
         tree = ast.parse(train_file.read())
     bootstrap = next(
@@ -26,7 +26,9 @@ def _bootstrap_block():
         and isinstance(node.test.operand, ast.Attribute)
         and node.test.operand.attr == 'done'
     )
-    return compile(ast.Module(body=[bootstrap]), train_path, 'exec')
+    helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                  and node.name == 'bootstrap_model')
+    return compile(ast.Module(body=[helper, bootstrap], type_ignores=[]), train_path, 'exec')
 
 
 class BootstrapTemporalStateTest(unittest.TestCase):
@@ -44,14 +46,10 @@ class BootstrapTemporalStateTest(unittest.TestCase):
         return cls(4, _ActionSpace(), self._args(mode))
 
     @staticmethod
-    def _snapshot(net):
-        return (
-            net.prev_shared, net.memdiff_sum, net.memdiff_count,
-            getattr(net, 'memdiff_w', None),
-            getattr(net, 'memdiff_w_prev', None),
-        )
+    def _snapshot(memory_state):
+        return dict(memory_state)
 
-    def _run_bootstrap(self, net, state):
+    def _run_bootstrap(self, net, state, memory_state):
         player = SimpleNamespace(
             done=False,
             state=state.squeeze(0),
@@ -59,6 +57,7 @@ class BootstrapTemporalStateTest(unittest.TestCase):
             cx=None,
             model=net,
             shared_states=[],
+            memory_state=memory_state,
         )
         exec(_bootstrap_block(), {'model': model, 'player': player, 'torch': torch})
 
@@ -75,43 +74,37 @@ class BootstrapTemporalStateTest(unittest.TestCase):
                     reference = self._model(cls, mode)
                     trial = self._model(cls, mode)
                     trial.load_state_dict(reference.state_dict())
-                    reference(state0, None, None)
-                    reference(state1, None, None)
-                    expected = reference(state1, None, None)
+                    reference_state = reference(state0, None, None)['memory_state']
+                    reference_state = reference(state1, None, None, reference_state)['memory_state']
+                    expected = reference(state1, None, None, reference_state)
 
-                    trial(state0, None, None)
-                    trial(state1, None, None)
-                    snapshot = self._snapshot(trial)
-                    self._run_bootstrap(trial, state1)
-                    self.assertIs(trial.prev_shared, snapshot[0])
-                    self.assertIs(trial.memdiff_sum, snapshot[1])
-                    self.assertEqual(trial.memdiff_count, snapshot[2])
-                    self.assertEqual(getattr(trial, 'memdiff_w', None), snapshot[3])
-                    self.assertEqual(getattr(trial, 'memdiff_w_prev', None), snapshot[4])
+                    memory_state = trial(state0, None, None)['memory_state']
+                    memory_state = trial(state1, None, None, memory_state)['memory_state']
+                    snapshot = self._snapshot(memory_state)
+                    self._run_bootstrap(trial, state1, memory_state)
+                    for name, previous in snapshot.items():
+                        self.assertIs(memory_state[name], previous)
 
-                    actual = trial(state1, None, None)
-                    for index in (0, 1, 4):
-                        self.assertTrue(torch.equal(actual[index], expected[index]))
+                    actual = trial(state1, None, None, memory_state)
+                    for name in ('value', 'action_logits', 'oracle1_prediction'):
+                        self.assertTrue(torch.equal(actual[name], expected[name]))
 
     def test_bootstrap_restores_state_after_forward_error(self):
         net = self._model(model.A3CRules2378OracleNoSplitSharedFutureDiff, 'concat_memdiff')
         state0 = torch.randn(1, 4, 80, 80)
         state1 = torch.randn(1, 4, 80, 80)
-        net(state0, None, None)
-        net(state1, None, None)
-        snapshot = self._snapshot(net)
+        memory_state = net(state0, None, None)['memory_state']
+        memory_state = net(state1, None, None, memory_state)['memory_state']
+        snapshot = self._snapshot(memory_state)
 
         def fail(actor_feat):
             raise RuntimeError('oracle failure')
 
         net._oracle_output = fail
         with self.assertRaises(RuntimeError):
-            self._run_bootstrap(net, state1)
-        self.assertIs(net.prev_shared, snapshot[0])
-        self.assertIs(net.memdiff_sum, snapshot[1])
-        self.assertEqual(net.memdiff_count, snapshot[2])
-        self.assertEqual(getattr(net, 'memdiff_w', None), snapshot[3])
-        self.assertEqual(getattr(net, 'memdiff_w_prev', None), snapshot[4])
+            self._run_bootstrap(net, state1, memory_state)
+        for name, previous in snapshot.items():
+            self.assertIs(memory_state[name], previous)
 
 
 if __name__ == '__main__':

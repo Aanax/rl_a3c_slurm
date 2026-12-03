@@ -86,18 +86,34 @@ class EvaluationCompatibilityTest(unittest.TestCase):
         net = model.A3CRules2378OracleNoSplitSharedFutureDiffIntrinsicCritic(4, _Env.action_space, args)
         net.critic_linear_intrinsic.weight.data.zero_()
         net.critic_linear_intrinsic.bias.data.fill_(2.5)
-        net.memdiff_sum = torch.ones(1, 64, 4, 4)
-        net.memdiff_count, net.memdiff_w, net.memdiff_w_prev = 9, 99.0, 55.0
-        evaluation._reset_model_memory(net)
-        self.assertIsNone(net.memdiff_sum)
-        self.assertEqual((net.memdiff_count, net.memdiff_w, net.memdiff_w_prev), (0, 0.0, 1.0))
-        episodes = evaluation.run_evaluation(net, _Env(), args)
+        legacy_memory = SimpleNamespace(memdiff_sum=torch.ones(1, 64, 4, 4),
+                                        memdiff_count=9, memdiff_w=99.0, memdiff_w_prev=55.0)
+        evaluation._reset_model_memory(legacy_memory)
+        self.assertIsNone(legacy_memory.memdiff_sum)
+        self.assertEqual((legacy_memory.memdiff_count, legacy_memory.memdiff_w,
+                          legacy_memory.memdiff_w_prev), (0, 0.0, 1.0))
+        states_seen, states_returned = [], []
+        forward = net.forward
+
+        def record_forward(*inputs, **kwargs):
+            states_seen.append(kwargs['memory_state'])
+            output = forward(*inputs, **kwargs)
+            states_returned.append(output['memory_state'])
+            return output
+
+        with patch.object(net, 'forward', side_effect=record_forward):
+            episodes = evaluation.run_evaluation(net, _Env(), args)
         for episode in episodes:
             self.assertIn('Vs_intrinsic', episode)
             np.testing.assert_array_equal(episode['Vs_intrinsic'], np.full((2, 1), 2.5))
             self.assertEqual(episode['x_restoreds'].shape, (2, 64, 4, 4))
             self.assertNotIn('Vs_intrinsic2', episode)
-        self.assertEqual((net.memdiff_count, net.memdiff_w, net.memdiff_w_prev), (2, 1.0, 1.0))
+        self.assertEqual(states_seen[0], {})
+        self.assertEqual(states_seen[2], {})
+        for state in (states_returned[1], states_returned[3]):
+            self.assertEqual((state['memdiff_count'], state['memdiff_w'],
+                              state['memdiff_w_prev']), (2, 1.0, 1.0))
+        self.assertFalse(hasattr(net, 'memdiff_sum'))
 
 
 class VisualizationPanelsTest(unittest.TestCase):

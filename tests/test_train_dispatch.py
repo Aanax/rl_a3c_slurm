@@ -31,8 +31,8 @@ class TrainDispatchTest(unittest.TestCase):
                     self.assertEqual(received, arguments)
                     return 'one-level'
 
-                with patch.dict(sys.modules, {'train_one_level': SimpleNamespace(train=dedicated)}):
-                    with patch.object(train, 'atari_env', side_effect=AssertionError('one-level bypassed dedicated trainer')):
+                with patch.dict(sys.modules, {'trainer.one_level': SimpleNamespace(train=dedicated)}):
+                    with patch.object(train, '_train_legacy_hierarchy', side_effect=AssertionError('one-level bypassed dedicated trainer')):
                         self.assertEqual(train.train(*arguments), 'one-level')
 
     def test_oracle_two_level_keeps_its_own_trainer(self):
@@ -42,7 +42,7 @@ class TrainDispatchTest(unittest.TestCase):
             self.assertEqual(received, arguments)
             return 'two-level'
 
-        with patch.dict(sys.modules, {'train_two_level': SimpleNamespace(train=dedicated)}):
+        with patch.dict(sys.modules, {'trainer.two_level': SimpleNamespace(train=dedicated)}):
             with patch.object(train, '_train_legacy_hierarchy', side_effect=AssertionError('oracle used legacy trainer')):
                 self.assertEqual(train.train(*arguments), 'two-level')
 
@@ -67,7 +67,7 @@ class TrainDispatchTest(unittest.TestCase):
 
         with patch.dict(model.__dict__):
             model.__dict__.pop('A3CRules2378OracleTwoLevel', None)
-            with patch.dict(sys.modules, {'train_one_level': SimpleNamespace(train=dedicated)}):
+            with patch.dict(sys.modules, {'trainer.one_level': SimpleNamespace(train=dedicated)}):
                 self.assertEqual(train.train(*arguments), 'one-level')
 
 

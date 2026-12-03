@@ -6,7 +6,7 @@ import torch
 from environment import atari_env
 from utils import setup_logger
 import model
-from player_util import Agent
+from agent import agent_class_for_model
 from torch.autograd import Variable
 import time
 import logging
@@ -34,7 +34,7 @@ def test(args, shared_model, env_conf, frames_total):
     start_time = time.time()
     num_tests = 0
     reward_total_sum = 0
-    player = Agent(None, env, args, None)
+    player = agent_class_for_model(shared_model)(None, env, args, None)
     player.gpu_id = gpu_id
     player.model = getattr(model, args.model_type)(player.env.observation_space.shape[0], player.env.action_space, args)
 

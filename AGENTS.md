@@ -34,7 +34,7 @@
 1. Копировать ближайшие актуальные config, launcher и runner; проследить реальные аргументы
    и пути до `src/main.py`. README и старые shell-файлы могут описывать другой протокол.
 2. Проверить параметры через parser `[DEFAULT]` в `src/main.py`, а `model_type` через
-   `getattr(model, args.model_type)` и `src/model.py`. CLI позиционный:
+   `getattr(model, args.model_type)` и `src/model/__init__.py`. CLI позиционный:
    `python src/main.py CONFIG_PATH PARALLEL_ID`.
 3. Менять только заявленный фактор. Изменение модели, обучения или evaluation
    явно включать в карточку и review.

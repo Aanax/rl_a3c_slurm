@@ -8,7 +8,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 import model
-from oracle_loss import compute_oracle_losses
+from loss.one_level import compute_oracle_losses
 
 
 class _FutureModel(model._FutureSharedDiffTargetMixin):

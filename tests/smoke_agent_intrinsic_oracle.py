@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 import model
-from player_util import Agent
+from agent import OneLevelAgent as Agent
 
 
 TOKENS = (

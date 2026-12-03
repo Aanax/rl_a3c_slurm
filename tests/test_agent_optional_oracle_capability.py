@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-import player_util
+import agent.legacy as legacy_module
 from player_util import Agent
 
 
@@ -54,7 +54,7 @@ class AgentOptionalOracleCapabilityTest(unittest.TestCase):
                     SimpleNamespace(hidden_size=1),
                     torch.zeros(4, 80, 80),
                 )
-                with patch.object(player_util, 'model_module', SimpleNamespace()):
+                with patch.object(legacy_module, 'model_module', SimpleNamespace()):
                     agent.action_train()
 
                 self.assertEqual(env.steps, 1)

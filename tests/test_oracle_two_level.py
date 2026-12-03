@@ -11,7 +11,7 @@ import model
 
 
 def _load_train_helpers():
-    train_path = Path(__file__).resolve().parents[1] / "src" / "train_two_level.py"
+    train_path = Path(__file__).resolve().parents[1] / "src" / "loss" / "two_level.py"
     tree = ast.parse(train_path.read_text())
     wanted = {
         "_option_index",
@@ -108,10 +108,10 @@ class OracleTwoLevelTest(unittest.TestCase):
             option0 = forward_option(0)
             option2 = forward_option(2)
 
-        self.assertEqual(int(option0[8].item()), 0)
-        self.assertEqual(int(option2[8].item()), 2)
-        self.assertAlmostEqual(float(option0[0].item()), 0.0)
-        self.assertAlmostEqual(float(option2[0].item()), 2.0)
+        self.assertEqual(int(option0['option'].item()), 0)
+        self.assertEqual(int(option2['option'].item()), 2)
+        self.assertAlmostEqual(float(option0['value'].item()), 0.0)
+        self.assertAlmostEqual(float(option2['value'].item()), 2.0)
         net.oracle1_head.weight.data.zero_()
         net.oracle1_head.bias.data.zero_()
         for option_id in range(num_options):
@@ -119,9 +119,9 @@ class OracleTwoLevelTest(unittest.TestCase):
         with torch.no_grad():
             oracle0 = forward_option(0)
             oracle2 = forward_option(2)
-        self.assertAlmostEqual(float(oracle0[4][0, 0, 0, 0].item()), 0.0)
-        self.assertAlmostEqual(float(oracle2[4][0, 0, 0, 0].item()), 2.0)
-        self.assertTrue(torch.equal(option0[-1], option2[-1]))
+        self.assertAlmostEqual(float(oracle0['oracle1_prediction'][0, 0, 0, 0].item()), 0.0)
+        self.assertAlmostEqual(float(oracle2['oracle1_prediction'][0, 0, 0, 0].item()), 2.0)
+        self.assertTrue(torch.equal(option0['oracle2_prediction'], option2['oracle2_prediction']))
 
     def test_option_return_covers_only_that_option(self):
         gamma = 0.5
@@ -213,9 +213,9 @@ class OracleTwoLevelTest(unittest.TestCase):
             observation, None, None, option_index=torch.tensor([[2]]),
         )
 
-        self.assertEqual(int(output[8].item()), 2)
-        self.assertAlmostEqual(float(output[0].item()), 2.0)
-        self.assertAlmostEqual(float(output[5].item()), 2.0)
+        self.assertEqual(int(output['option'].item()), 2)
+        self.assertAlmostEqual(float(output['value'].item()), 2.0)
+        self.assertAlmostEqual(float(output['value_intrinsic'].item()), 2.0)
 
     def test_external_bootstrap_averages_over_the_option_policy(self):
         num_options = 4
@@ -237,7 +237,7 @@ class OracleTwoLevelTest(unittest.TestCase):
             marginal_external=True,
         )
 
-        self.assertAlmostEqual(float(output[0].item()), 2.0)
+        self.assertAlmostEqual(float(output['value'].item()), 2.0)
         self.assertAlmostEqual(float(net.marginal_external_value.item()), 3.0, places=4)
 
     def test_level2_return_crosses_option_boundaries(self):
@@ -252,7 +252,8 @@ class OracleTwoLevelTest(unittest.TestCase):
         )
 
     def test_train_level2_return_runs_through_the_batch(self):
-        source = (Path(__file__).resolve().parents[1] / "src" / "train_two_level.py").read_text()
+        source = (Path(__file__).resolve().parents[1] / "src" / "loss" / "two_level.py").read_text()
+        trainer_source = (Path(__file__).resolve().parents[1] / "src" / "trainer" / "two_level.py").read_text()
         self.assertIn("external_batch_tail = player.values[-1].detach()", source)
         self.assertIn("R2 = player.values2[-1].detach()", source)
         self.assertNotIn("R1_critic", source)
@@ -263,7 +264,7 @@ class OracleTwoLevelTest(unittest.TestCase):
             "R2 = args.gamma2 * R2 + (1.0 - args.gamma) * R1", source,
         )
         self.assertNotIn("args.gamma * level2_reward", source)
-        self.assertIn("option_index=player.actions2[-1]", source)
+        self.assertIn("option_index=player.actions2[-1]", trainer_source)
 
     def test_oracle_target_is_zero_at_option_end(self):
         gamma = 0.5
@@ -362,8 +363,9 @@ class OracleTwoLevelTest(unittest.TestCase):
         self.assertFalse(ended.requires_grad)
 
     def test_train_cuts_oracle_target_at_option_end(self):
-        source = (Path(__file__).resolve().parents[1] / "src" / "train_two_level.py").read_text()
-        self.assertIn("oracle_bootstrap = model_output[4].detach()", source)
+        source = (Path(__file__).resolve().parents[1] / "src" / "loss" / "two_level.py").read_text()
+        trainer_source = (Path(__file__).resolve().parents[1] / "src" / "trainer" / "two_level.py").read_text()
+        self.assertIn("oracle_bootstrap = model_output['oracle1_prediction'].detach()", trainer_source)
         self.assertIn("G_t = oracle_option_target(", source)
         self.assertIn("player.option_end_oracle[i]", source)
         self.assertNotIn("G_t = option_activation_returns(", source)
@@ -381,34 +383,34 @@ class OracleTwoLevelTest(unittest.TestCase):
         observation = torch.ones(1, 1, 80, 80)
         first = net(observation, None, None, option_index=0)
         second = net(observation, None, None, option_index=3)
-        self.assertEqual(tuple(first[4].shape), (1, 64, 4, 4))
-        self.assertEqual(tuple(first[-3].shape), (1, 64, 4, 4))
-        self.assertEqual(tuple(first[-2].shape), tuple(first[-1].shape))
-        self.assertEqual(tuple(first[-1].shape), (1, 32, 4, 4))
+        self.assertEqual(tuple(first['oracle1_prediction'].shape), (1, 64, 4, 4))
+        self.assertEqual(tuple(first['s1'].shape), (1, 64, 4, 4))
+        self.assertEqual(tuple(first['s2'].shape), tuple(first['oracle2_prediction'].shape))
+        self.assertEqual(tuple(first['oracle2_prediction'].shape), (1, 32, 4, 4))
         self.assertEqual(net.oracle2_head.in_channels, 32)
-        self.assertEqual(int(first[8].item()), 0)
-        self.assertEqual(int(second[8].item()), 3)
-        self.assertEqual(tuple(first[-4].shape), (1, 1))
-        self.assertTrue(torch.equal(first[-4], second[-4]))
+        self.assertEqual(int(first['option'].item()), 0)
+        self.assertEqual(int(second['option'].item()), 3)
+        self.assertEqual(tuple(first['value_intrinsic2'].shape), (1, 1))
+        self.assertTrue(torch.equal(first['value_intrinsic2'], second['value_intrinsic2']))
         self.assertEqual(
             net.critic_linear_intrinsic2.in_features,
             net.critic_linear2.in_features,
         )
-        self.assertTrue(torch.equal(first[-3], second[-3]))
-        self.assertTrue(torch.equal(first[-2], second[-2]))
+        self.assertTrue(torch.equal(first['s1'], second['s1']))
+        self.assertTrue(torch.equal(first['s2'], second['s2']))
         option_delta = (
             net.oracle1_head.weight[:, 64, 0, 0]
             - net.oracle1_head.weight[:, 67, 0, 0]
         ).view(1, 64, 1, 1)
         self.assertTrue(torch.allclose(
-            first[4] - second[4], option_delta.expand_as(first[4]),
+            first['oracle1_prediction'] - second['oracle1_prediction'], option_delta.expand_as(first['oracle1_prediction']),
             atol=1e-6, rtol=1e-5,
         ))
-        self.assertTrue(torch.equal(first[-1], second[-1]))
-        self.assertFalse(first[-3].requires_grad)
-        self.assertFalse(first[-2].requires_grad)
-        self.assertTrue(first[4].requires_grad)
-        self.assertTrue(first[-1].requires_grad)
+        self.assertTrue(torch.equal(first['oracle2_prediction'], second['oracle2_prediction']))
+        self.assertFalse(first['s1'].requires_grad)
+        self.assertFalse(first['s2'].requires_grad)
+        self.assertTrue(first['oracle1_prediction'].requires_grad)
+        self.assertTrue(first['oracle2_prediction'].requires_grad)
 
         concat_args = _args(4)
         concat_args.actor_input_mode = "concat"
@@ -417,9 +419,9 @@ class OracleTwoLevelTest(unittest.TestCase):
             1, SimpleNamespace(n=3), concat_args,
         )
         concat_out = concat_net(observation, None, None, option_index=1)
-        self.assertEqual(tuple(concat_out[4].shape), (1, 64, 4, 4))
-        self.assertEqual(tuple(concat_out[-1].shape), (1, 32, 4, 4))
-        self.assertEqual(tuple(concat_out[-2].shape), (1, 32, 4, 4))
+        self.assertEqual(tuple(concat_out['oracle1_prediction'].shape), (1, 64, 4, 4))
+        self.assertEqual(tuple(concat_out['oracle2_prediction'].shape), (1, 32, 4, 4))
+        self.assertEqual(tuple(concat_out['s2'].shape), (1, 32, 4, 4))
 
     def test_oracle_gradients_reach_the_shared_encoder(self):
         net = model.A3CRules2378OracleTwoLevel(
@@ -429,21 +431,23 @@ class OracleTwoLevelTest(unittest.TestCase):
             if isinstance(module, torch.nn.Conv2d) and module.bias is not None:
                 module.bias.data.fill_(0.1)
         observation = torch.ones(1, 1, 80, 80)
-        pred_s1 = net(observation, None, None, option_index=0)[4]
+        output = net(observation, None, None, option_index=0)
+        pred_s1 = output['oracle1_prediction']
         pred_s1.sum().backward()
         self.assertIsNotNone(net.shared_encoder.conv1.weight.grad)
         self.assertTrue(torch.any(net.shared_encoder.conv1.weight.grad != 0))
         net.zero_grad()
-        if net.prev_shared is not None:
-            net.prev_shared = net.prev_shared.detach()
+        memory = {name: value.detach() if torch.is_tensor(value) else value
+                  for name, value in output['memory_state'].items()}
         net.level2_encoder.conv1.bias.data.fill_(0.1)
-        pred_s2 = net(observation, None, None, option_index=0)[-1]
+        pred_s2 = net(observation, None, None, memory_state=memory, option_index=0)['oracle2_prediction']
         pred_s2.sum().backward()
         self.assertIsNotNone(net.shared_encoder.conv1.weight.grad)
         self.assertTrue(torch.any(net.shared_encoder.conv1.weight.grad != 0))
 
     def test_train_level2_actor_uses_internal_advantage(self):
-        source = (Path(__file__).resolve().parents[1] / "src" / "train_two_level.py").read_text()
+        source = (Path(__file__).resolve().parents[1] / "src" / "loss" / "two_level.py").read_text()
+        trainer_source = (Path(__file__).resolve().parents[1] / "src" / "trainer" / "two_level.py").read_text()
         self.assertIn("advantage_intrinsic2.detach()", source)
         self.assertNotIn("(advantage2 + advantage_intrinsic2).detach()", source)
         self.assertIn("delta2 = advantage2.detach()", source)
@@ -452,17 +456,18 @@ class OracleTwoLevelTest(unittest.TestCase):
         self.assertIn("(1.0 - args.gamma2) * cosine_const2", source)
 
     def test_train_oracle_targets_use_hidden_states(self):
-        source = (Path(__file__).resolve().parents[1] / "src" / "train_two_level.py").read_text()
+        source = (Path(__file__).resolve().parents[1] / "src" / "loss" / "two_level.py").read_text()
+        trainer_source = (Path(__file__).resolve().parents[1] / "src" / "trainer" / "two_level.py").read_text()
         self.assertIn("player.s1_states[i + 1] - player.s1_states[i]", source)
         self.assertIn("player.s2_states[i + 1] - player.s2_states[i]", source)
         self.assertIn(
             "player.s1_states[i + 1] - player.s1_states[i],\n"
-            "                    args.gamma_oracle,",
+            "            args.gamma_oracle,",
             source,
         )
         self.assertIn(
             "player.s2_states[i + 1] - player.s2_states[i],\n"
-            "                    args.gamma_oracle2,",
+            "            args.gamma_oracle2,",
             source,
         )
         self.assertIn(
@@ -471,15 +476,16 @@ class OracleTwoLevelTest(unittest.TestCase):
         )
 
     def test_external_critic_uses_option_activation(self):
-        source = (Path(__file__).resolve().parents[1] / "src" / "train_two_level.py").read_text()
+        source = (Path(__file__).resolve().parents[1] / "src" / "loss" / "two_level.py").read_text()
+        trainer_source = (Path(__file__).resolve().parents[1] / "src" / "trainer" / "two_level.py").read_text()
         player_source = (
-            Path(__file__).resolve().parents[1] / "src" / "player_util.py"
+            Path(__file__).resolve().parents[1] / "src" / "agent" / "two_level.py"
         ).read_text()
         self.assertIn("player.option_end_values", source)
         self.assertIn("player.option_end_intrinsic", source)
         self.assertIn("player.option_end_oracle", source)
         self.assertIn("activation_bootstrap(", source)
-        self.assertIn("option_end_values[-1] = output[0].detach()", player_source)
+        self.assertIn("option_end_values[-1] = output['value'].detach()", player_source)
         self.assertNotIn("R1_critic", source)
         self.assertNotIn("gae_intrinsic = option_truncated_gae(", source)
         self.assertNotIn("delta_t_intrinsic = level1_option_delta(", source)

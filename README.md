@@ -6,9 +6,10 @@ This project implements Asynchronous Advantage Actor-Critic (A3C) reinforcement 
 
 - `src/` - Main source code
   - `main.py` - Main entry point for running experiments
-  - `train.py` - Training worker processes
+  - `train.py` - Public training dispatcher
+  - `trainer/` - Shared worker lifecycle and one-level, two-level, legacy trainers
   - `test.py` - Test agent for evaluation (running in parallel wit main training)
-  - `model.py` - A3C model architecture
+  - `model/` - Common components, one-level, two-level and legacy model architectures
   - `environment.py` - Atari environment wrapper
   - `player_util.py` - Agent utilities (defines Agent class)
   - `shared_optim.py` - Shared optimizer for multiprocessing

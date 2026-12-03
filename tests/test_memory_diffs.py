@@ -40,19 +40,21 @@ class MemoryDiffsTest(unittest.TestCase):
         for gamma in (0., .5, .99, 1.):
             with self.subTest(gamma=gamma):
                 memory = _Memory(gamma)
-                self.assertEqual(getattr(memory, 'memdiff_w', None), 0.)
-                self.assertEqual(getattr(memory, 'memdiff_w_prev', None), 1.)
+                state = {}
                 features = _features()
                 for index, (shared, expected) in enumerate(
                         zip(features, _reference(features, gamma))):
-                    actual = memory._memory_diffs(shared)
+                    normalized, raw, next_state = memory._memory_diffs(shared, state)
+                    self.assertIsNot(next_state, state)
+                    state = next_state
+                    actual = (normalized, raw)
                     for result, reference in zip(actual, expected):
                         self.assertTrue(torch.allclose(result, reference, rtol=1e-12, atol=1e-12))
-                    self.assertAlmostEqual(memory.memdiff_w,
+                    self.assertAlmostEqual(state['memdiff_w'],
                                            sum(gamma ** j for j in range(index + 1)))
-                    self.assertAlmostEqual(memory.memdiff_w_prev,
+                    self.assertAlmostEqual(state['memdiff_w_prev'],
                                            sum(gamma ** j for j in range(index)) if index else 1.)
-                    self.assertEqual(memory.memdiff_count, index + 1)
+                    self.assertEqual(state['memdiff_count'], index + 1)
 
     def test_gradients_match_explicit_weighted_history(self):
         for gamma in (0., .5, .99, 1.):
@@ -61,7 +63,11 @@ class MemoryDiffsTest(unittest.TestCase):
                 reference_features = [feature.detach().clone().requires_grad_()
                                       for feature in features]
                 memory = _Memory(gamma)
-                actual = [memory._memory_diffs(shared) for shared in features]
+                state = {}
+                actual = []
+                for shared in features:
+                    normalized, raw, state = memory._memory_diffs(shared, state)
+                    actual.append((normalized, raw))
                 expected = _reference(reference_features, gamma)
                 actual_loss = sum(normalized.pow(2).sum() + .3 * raw.pow(2).sum()
                                   for normalized, raw in actual)

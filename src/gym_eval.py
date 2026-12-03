@@ -6,7 +6,7 @@ import torch
 from environment import atari_env
 from utils import read_config, setup_logger
 from model import A3Clstm
-from player_util import Agent
+from agent import LegacyAgent as Agent
 import gym
 import logging
 import time
