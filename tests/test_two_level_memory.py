@@ -242,9 +242,6 @@ class AgentTest(unittest.TestCase):
         for _ in range(4):
             player.action_train()
         self.assertTrue(player.done)
-        self.assertEqual(player.memdiff_count, 5)
-        self.assertEqual(player.memdiff_count2, 5)
-        player._clear_memory()
         self.assertIsNone(player.memdiff_sum)
         self.assertEqual(player.memdiff_count, 0)
         self.assertIsNone(player.memdiff_sum2)
@@ -264,6 +261,31 @@ class AgentTest(unittest.TestCase):
             changed = player.options[i].item() != player.options[i + 1].item()
             self.assertEqual(player.option_end_values[i] is not None, changed)
         self.assertIsNone(player.option_end_values[-1])
+
+    def test_memory_survives_a_batch_boundary_inside_a_life(self):
+        torch.manual_seed(0)
+        args = make_args(num_options=2)
+        env = FakeGame(life_length=20)
+        player = Agent(None, env, args, None)
+        player.model = model.A3CRules2378OracleTwoLevelMemory(1, env.action_space, args)
+        player.state = torch.from_numpy(env.reset()).float()
+
+        player.action_train()
+        player.action_train()
+        carried = player.memdiff_sum.detach().clone()
+        carried2 = player.memdiff_sum2.detach().clone()
+        player._detach_memory()
+
+        self.assertEqual(player.memdiff_count, 2)
+        self.assertEqual(player.memdiff_count2, 2)
+        self.assertFalse(player.memdiff_sum.requires_grad)
+        self.assertFalse(player.memdiff_sum2.requires_grad)
+        self.assertTrue(torch.equal(player.memdiff_sum, carried))
+        self.assertTrue(torch.equal(player.memdiff_sum2, carried2))
+
+        player.action_train()
+        self.assertEqual(player.memdiff_count, 3)
+        self.assertEqual(player.memdiff_count2, 3)
 
 
 class TrainLoopTest(unittest.TestCase):

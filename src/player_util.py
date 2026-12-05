@@ -23,7 +23,8 @@ class Agent(object):
         self.reward = 0
         self.eps_len = 0
         # Memory: discounted sum of earlier features, and how many frames are in it.
-        # Level 1 stores s1. Level 2 stores s2. They are reset together.
+        # Level 1 stores s1. Level 2 stores s2. A life ends both. A batch boundary
+        # keeps the sums and cuts their graph.
         self.memdiff_sum = None
         self.memdiff_count = 0
         self.memdiff_sum2 = None
@@ -69,6 +70,13 @@ class Agent(object):
         self.memdiff_sum2 = None
         self.memdiff_count2 = 0
 
+    def _detach_memory(self):
+        """Keep both episodic sums and cut the graph at a batch boundary."""
+        if self.memdiff_sum is not None:
+            self.memdiff_sum = self.memdiff_sum.detach()
+        if self.memdiff_sum2 is not None:
+            self.memdiff_sum2 = self.memdiff_sum2.detach()
+
     def action_train(self):
         state = self.state.unsqueeze(0)
         out = self._forward(state)
@@ -101,9 +109,8 @@ class Agent(object):
         self.reward = max(min(self.reward, 1), -1)
         self.eps_len += 1
 
-        # The played step extends the memory. A lost life does not clear it:
-        # train.py drops both sums at the batch boundary. The option-end
-        # forward above sees the same sums and does not replace them.
+        # The played step extends the memory. The option-end forward above
+        # sees the same sums and does not replace them.
         self._keep_memory(out)
 
         # Store this step
@@ -129,10 +136,13 @@ class Agent(object):
         self.option_end_values_intrinsic.append(None)
         self.option_end_oracle1.append(None)
 
-        # After a lost life there is no next state: its features count as zero
+        # After a lost life there is no next state: its features count as zero.
+        # The next life starts with empty memory. The sums stay through batch
+        # boundaries while this life continues.
         if self.done:
             self.s1_states.append(torch.zeros_like(out['s1']))
             self.s2_states.append(torch.zeros_like(out['s2']))
+            self._clear_memory()
         return self
 
     def action_test(self):

@@ -264,9 +264,10 @@ def train(rank, args, shared_model, optimizer, env_conf, frames_total):
             ensure_shared_grads(player.model, shared_model)
             optimizer.step()
 
-            # Memory lives inside this batch only. The next batch starts empty,
-            # whether the life ended here or the game is still going.
-            player._clear_memory()
+            # The sums keep running from the start of the life. Cut the graph
+            # here so the next batch does not backprop into this one. A lost
+            # life already cleared the sums in action_train.
+            player._detach_memory()
 
             # ---------------------------------------------------------------
             # 5. Logs

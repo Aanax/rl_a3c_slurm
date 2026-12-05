@@ -20,4 +20,5 @@ Eval_*/
 .cursor/
 .venv/
 logs/
+gifs/
 _unused/
