@@ -7,7 +7,7 @@ After every finished game (all lives lost) it
   - sometimes saves a gif of the game
   - waits 60 seconds before the next game
 
-The option is still sampled here (the model stays in training mode);
+For TwoLevel the option is still sampled here (the model stays in training mode);
 only the game action is greedy.
 """
 from __future__ import division
@@ -17,8 +17,8 @@ from setproctitle import setproctitle as ptitle
 import torch
 from environment import atari_env
 from utils import save_checkpoint, setup_logger
-import model
-from player_util import Agent
+import models as model
+from agent import agent_class_for_model
 import time
 import logging
 import imageio
@@ -36,10 +36,14 @@ def test(args, shared_model, env_conf, frames_total):
 
     torch.manual_seed(args.seed)
     env = atari_env(args.env, env_conf, args)
-    player = Agent(None, env, args, None)
-    player.model = model.A3CRules2378OracleTwoLevelMemory(
+    player = agent_class_for_model(shared_model)(None, env, args, None)
+    player.model = getattr(model, args.model_type)(
         player.env.observation_space.shape[0], player.env.action_space, args
     )
+    # Preserve master's test policy: stochastic option, greedy game action.
+    player.model.train()
+    # Feature monitoring belongs to training; test records score/video only.
+    player.model.monitor_s = False
     player.state = torch.from_numpy(player.env.reset()).float()
 
     reward_sum = 0

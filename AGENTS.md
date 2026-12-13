@@ -39,9 +39,26 @@ byte-identical content; изменённый файл не перезаписы�
 проверяет эти inputs перед обучением и вызывает `src/main.py CONFIG_PATH RUN_ID`.
 Не запускать direct sbatch или ad hoc loops вместо общего helper.
 
+Текущий `src/main.py` поддерживает TwoLevel и исторический FutureShared OneLevel
+на CPU: `gpu_ids` отсутствует,
+пустой или `-1`. Возможность helper указать GPU resources не включает CUDA в
+этом entry point; явный GPU config отклоняется до запуска workers.
+
 `--runs` задаёт 1–10 независимых jobs, а не workers внутри job. Seeds/workers
 не меняются при повторении: положительный seed фиксирован, parallel_id не является
 seed offset. Для seed sweep нужен отдельно согласованный mapping run → seed → config.
+
+## Соответствие gamma уровням
+
+Для нового двухуровневого протокола свободны только critic discounts уровней:
+`gamma = gamma1` и `gamma2 = gamma2`. Память и oracle уровня используют discount
+предыдущего уровня: `gamma_memory = gamma_oracle = gamma0`,
+`gamma_memory2 = gamma_oracle2 = gamma1`. Концептуальный `gamma0 = 0` по умолчанию
+соответствует одношаговому горизонту среды; отдельный CLI-параметр не добавляется.
+Не подбирать эти четыре поля независимо от указанного соответствия.
+Конфиг OneLevel от 20261206 — отдельно обозначенная историческая regression
+с `gamma = 0.9375`, `gamma_oracle = gamma_memory = 0`; это не второй вариант
+нового двухуровневого протокола.
 
 ## Runtime outputs и receipts
 
