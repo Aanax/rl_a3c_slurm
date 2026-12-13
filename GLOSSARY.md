@@ -210,7 +210,12 @@ option. **Probe** на смене option оценивает закончившу
 GPU в текущем CPU-only training entry.
 
 **`--env`** — отдельный аргумент с именем или абсолютным prefix Conda environment;
-это не Atari-параметр `[DEFAULT] env`. **`--runs N`** — 1–10 отдельных jobs,
+это не Atari-параметр `[DEFAULT] env`. Обязательный **`--conda-root`** задаёт
+абсолютный prefix установки Conda с `bin/activate`, отдельно от environment.
+Оба значения передаются generated job как runtime arguments и не зашиваются
+в script. Генерация не требует существующей установки; submit проверяет её
+activation script до создания outputs, а job проверяет его на выделенном узле.
+**`--runs N`** — 1–10 отдельных jobs,
 не число workers и не автоматический seed sweep. Без `--submit` helper только
 проверяет и создаёт `slurm_scripts/our/run_from_config_X.sh`.
 Submit требует отдельного разрешения и проверенного immutable snapshot;

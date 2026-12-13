@@ -109,8 +109,8 @@ def load_inputs(config_path):
 def render(root, config_path, resources, experiment, env_path):
     """Render a pure job script with pinned inputs and quoted absolute paths.
 
-    ENV and RUN_ID are runtime arguments, so selecting another Conda
-    environment does not rewrite the generated experiment script.
+    ENV, RUN_ID and CONDA_ROOT are runtime arguments, so selecting another
+    Conda installation or environment does not rewrite the experiment script.
     """
     quote = shlex.quote
     extra_resources = "".join(
@@ -128,18 +128,23 @@ if [[ -z ${{SLURM_JOB_ID:-}} ]]; then
     echo "This script requires an allocated Slurm job" >&2
     exit 1
 fi
-if [[ $# -ne 2 || -z $1 || ! $2 =~ ^([1-9]|10)$ ]]; then
-    echo "Usage: $0 ENV RUN_ID" >&2
+if [[ $# -ne 3 || -z $1 || ! $2 =~ ^([1-9]|10)$ || $3 != /* ]]; then
+    echo "Usage: $0 ENV RUN_ID CONDA_ROOT" >&2
     exit 1
 fi
 snapshot_root={quote(str(root))}
 config_path={quote(str(config_path))}
 conda_env=$1
 run_id=$2
+conda_root=$3
+if [[ ! -f "$conda_root/bin/activate" || ! -r "$conda_root/bin/activate" ]]; then
+    echo "Conda installation must contain readable bin/activate: $conda_root" >&2
+    exit 1
+fi
 cd -- "$snapshot_root/run_workdirs/$run_id"
 # Existing activation scripts reference unset variables; keep strict mode afterward.
 set +u
-source /s/ls4/users/dartl0l/anaconda/bin/activate "$conda_env"
+source "$conda_root/bin/activate" "$conda_env"
 set -u
 # Verify the reviewed inputs in memory, without creating a checksum file.
 python - "$snapshot_root" "$config_path" {quote(file_hash(config_path))} \\
@@ -193,7 +198,7 @@ def submission_paths(root, experiment):
     return workdirs, receipt, canonical
 
 
-def submit(root, script, experiment, environment, conda_env, count):
+def submit(root, script, experiment, environment, conda_env, conda_root, count):
     """Submit independent jobs, preserving every successful raw receipt.
 
     Recheck guards after generation and reserve the receipt exclusively.
@@ -219,7 +224,7 @@ def submit(root, script, experiment, environment, conda_env, count):
             command = [
                 "sbatch", "--parsable", "--output=" + str(logs / "slurm-%j.out"),
                 "--error=" + str(logs / "slurm-%j.err"), str(script),
-                conda_env, str(run_id),
+                conda_env, str(run_id), str(conda_root),
             ]
             result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     universal_newlines=True)
@@ -251,6 +256,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     parser.add_argument("--env", required=True, help="Conda environment name or path")
+    parser.add_argument("--conda-root", required=True, type=Path,
+                        help="Absolute Conda installation prefix containing bin/activate")
     parser.add_argument("--runs", required=True, type=int, choices=range(1, 11))
     parser.add_argument("--submit", action="store_true")
     args = parser.parse_args()
@@ -259,15 +266,24 @@ def main():
                 and (args.env in (".", "..") or args.env.startswith("-")
                      or not re.fullmatch(r"[A-Za-z0-9_.-]+", args.env)))):
         parser.error("--env must be a Conda name or absolute prefix without control characters")
+    if not args.conda_root.is_absolute() or not str(args.conda_root).isprintable():
+        parser.error("--conda-root must be an absolute installation prefix "
+                     "without control characters")
     config_path = args.config.resolve()
     root, resources, experiment, environment, env_path = load_inputs(config_path)
     script = root / "slurm_scripts/our" / ("run_from_config_" + experiment + ".sh")
     if args.submit:
+        # Preparation may run without Conda installed; submission must fail
+        # before creating runtime outputs when this installation is unusable.
+        activation = args.conda_root / "bin/activate"
+        if not activation.is_file() or not os.access(activation, os.R_OK):
+            raise ValueError("--conda-root must contain readable bin/activate")
         submission_paths(root, experiment)
     write_script(script, render(root, config_path, resources, experiment, env_path), root)
     print("Slurm script: " + str(script))
     if args.submit:
-        return submit(root, script, experiment, environment, args.env, args.runs)
+        return submit(root, script, experiment, environment,
+                      args.env, args.conda_root, args.runs)
     return 0
 
 

@@ -18,19 +18,27 @@ helper, а не разрешает новый исследовательский
 из `[DEFAULT] gpu_ids`. Training-параметры остаются в `[DEFAULT]`.
 
 Conda environment передавать отдельно через `--env`: имя или абсолютный prefix.
-Prefix с пробелами заключать в shell quotes. Не путать его с Atari `[DEFAULT] env`
-и не зашивать environment в INI или generated script.
+Абсолютный prefix установки Conda передавать обязательным `--conda-root`;
+активация выполняется через `<conda-root>/bin/activate`. Это отдельный путь
+от environment prefix. Пути с пробелами заключать в shell quotes. Не путать
+`--env` с Atari `[DEFAULT] env` и не зашивать environment или установку Conda
+в INI или generated script. Оба значения передаются job как runtime arguments:
+`ENV RUN_ID CONDA_ROOT`.
 
 ## Подготовка и submit
 
 ```bash
-python3 slurm_scripts/parallel_from_config.py configs/run_config_X.ini --env goarl_old --runs 10
+python3 slurm_scripts/parallel_from_config.py configs/run_config_X.ini \
+  --conda-root /absolute/path/to/conda --env goarl_old --runs 10
 ```
 
 Без `--submit` helper только генерирует и проверяет shell syntax одного файла
 `slurm_scripts/our/run_from_config_X.sh`. Он не создаёт runtime workdirs, log links
 или receipt. Повторно использовать существующий script можно только при
 byte-identical content; изменённый файл не перезаписывается.
+На стадии генерации установка Conda может отсутствовать. Перед `--submit`
+helper проверяет наличие читаемого `<conda-root>/bin/activate` до создания runtime
+outputs; generated job повторяет эту проверку на выделенном узле.
 
 После разрешения запуска указать config внутри проверенного immutable
 `rl_a3c_slurm_runs/X` snapshot и повторить команду с `--submit`. Helper не создаёт

@@ -3,6 +3,7 @@ import configparser
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,7 +36,15 @@ class ParallelFromConfigTest(unittest.TestCase):
         self.fake_bin = self.folder / 'mock_bin'
         self.fake_bin.mkdir()
         (self.fake_bin / 'bash').symlink_to(shutil.which('bash'))
+        (self.fake_bin / 'python').symlink_to(sys.executable)
         (self.fake_bin / 'python3').symlink_to(sys.executable)
+        self.conda_root = self.folder / "Conda's installation with spaces"
+        (self.conda_root / 'bin').mkdir(parents=True)
+        self.activation_log = self.folder / 'activated_environment.txt'
+        (self.conda_root / 'bin/activate').write_text(
+            'export PATH=' + shlex.quote(str(self.fake_bin)) + ':"$PATH"\n'
+            'printf "%s\\n" "$1" > ' + shlex.quote(str(self.activation_log)) + '\n'
+        )
         self.calls = self.folder / 'sbatch_calls.jsonl'
         self.count = self.folder / 'sbatch_count'
         fake_sbatch = self.fake_bin / 'sbatch'
@@ -69,9 +78,12 @@ class ParallelFromConfigTest(unittest.TestCase):
         with self.config_path.open('w') as stream:
             self.config.write(stream)
 
-    def run_helper(self, *options, config_path=None):
+    def run_helper(self, *options, config_path=None, include_conda_root=True):
+        command = [sys.executable, str(HELPER), str(config_path or self.config_path), *options]
+        if include_conda_root and '--conda-root' not in options:
+            command.extend(['--conda-root', str(self.conda_root)])
         return subprocess.run(
-            [sys.executable, str(HELPER), str(config_path or self.config_path), *options],
+            command,
             env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             universal_newlines=True,
         )
@@ -90,6 +102,48 @@ class ParallelFromConfigTest(unittest.TestCase):
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 universal_newlines=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+    def test_conda_installation_is_an_external_runtime_argument(self):
+        conda_root = self.folder / "Absent Conda's installation with spaces"
+        result = self.run_helper('--conda-root', str(conda_root),
+                                 '--env', 'goarl_old', '--runs', '1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        script = self.generated.read_text()
+        self.assertIn('conda_root=$3', script)
+        self.assertIn('source "$conda_root/bin/activate" "$conda_env"', script)
+        self.assertNotIn(str(conda_root), script)
+        self.assertNotIn('/s/ls4/users/dartl0l/anaconda', script)
+        repeated = self.run_helper('--conda-root', str(self.conda_root),
+                                   '--env', 'another_env', '--runs', '1')
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(self.generated.read_text(), script)
+
+    def test_requires_an_absolute_printable_conda_installation_prefix(self):
+        options = ('--env', 'goarl_old', '--runs', '1')
+        missing = self.run_helper(*options, include_conda_root=False)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('--conda-root', missing.stderr)
+        for conda_root in ('', 'relative/conda', '/invalid\nconda'):
+            with self.subTest(conda_root=conda_root):
+                result = self.run_helper(*options, '--conda-root', conda_root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.generated.exists())
+                self.assertEqual(self.recorded_calls(), [])
+
+    def test_submission_requires_activation_before_creating_outputs(self):
+        for conda_root in (self.folder / 'missing Conda', self.conda_root):
+            with self.subTest(conda_root=str(conda_root)):
+                if conda_root == self.conda_root:
+                    (conda_root / 'bin/activate').unlink()
+                result = self.run_helper('--conda-root', str(conda_root),
+                                         '--env', 'goarl_old', '--runs', '1', '--submit')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('readable bin/activate', result.stderr)
+                self.assertFalse(self.generated.exists())
+                self.assertFalse(self.receipt.exists())
+                self.assertFalse((self.root / 'run_workdirs').exists())
+                self.assertFalse(self.canonical.exists())
+                self.assertEqual(self.recorded_calls(), [])
 
     def test_identical_generation_reuses_script_and_refuses_modified_script(self):
         options = ('--env', 'goarl_old', '--runs', '1')
@@ -227,7 +281,7 @@ class ParallelFromConfigTest(unittest.TestCase):
             self.assertEqual(arguments, [
                 '--parsable', '--output=' + str(logs / 'slurm-%j.out'),
                 '--error=' + str(logs / 'slurm-%j.err'), str(self.generated),
-                conda_env, str(run_id),
+                conda_env, str(run_id), str(self.conda_root),
             ])
         self.assert_runtime_layout(3)
         repeated = self.run_helper('--env', conda_env, '--runs', '3', '--submit')
@@ -318,7 +372,8 @@ class ParallelFromConfigTest(unittest.TestCase):
         self.assertEqual(submitted.returncode, 0, submitted.stderr)
         environment = dict(self.environment, PATH=os.environ['PATH'])
         environment.pop('SLURM_JOB_ID', None)
-        runtime = subprocess.run(['bash', str(self.generated), 'goarl_old', '1'],
+        runtime = subprocess.run(['bash', str(self.generated), 'goarl_old', '1',
+                                  str(self.conda_root)],
                                  env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  universal_newlines=True)
         self.assertNotEqual(runtime.returncode, 0)
@@ -326,15 +381,37 @@ class ParallelFromConfigTest(unittest.TestCase):
         self.assertEqual(len(self.recorded_calls()), 1)
 
     def test_generated_script_propagates_training_failure_with_quoted_paths(self):
-        submitted = self.run_helper('--env', 'goarl_old', '--runs', '1', '--submit')
+        conda_env = "/fixture/env's prefix with spaces"
+        submitted = self.run_helper('--env', conda_env, '--runs', '1', '--submit')
         self.assertEqual(submitted.returncode, 0, submitted.stderr)
         environment = dict(self.environment, PATH=os.environ['PATH'], SLURM_JOB_ID='fixture')
-        runtime = subprocess.run(['bash', str(self.generated), 'goarl_old', '1'],
+        runtime = subprocess.run(['bash', str(self.generated), conda_env, '1',
+                                  str(self.conda_root)],
                                  env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  universal_newlines=True)
         self.assertEqual(runtime.returncode, 23, runtime.stderr)
+        self.assertEqual(self.activation_log.read_text(), conda_env + '\n')
         self.assertEqual(len(self.recorded_calls()), 1)
         self.assertTrue((self.root / 'run_workdirs/1/mytask_logs/mytask.log.fixture').exists())
+
+    def test_generated_script_requires_a_readable_conda_installation(self):
+        submitted = self.run_helper('--env', 'goarl_old', '--runs', '1', '--submit')
+        self.assertEqual(submitted.returncode, 0, submitted.stderr)
+        environment = dict(self.environment, PATH=os.environ['PATH'], SLURM_JOB_ID='fixture')
+        invalid_arguments = (
+            ('goarl_old', '1'),
+            ('goarl_old', '1', 'relative/conda'),
+            ('goarl_old', '1', str(self.folder / 'missing Conda')),
+        )
+        for arguments in invalid_arguments:
+            with self.subTest(arguments=arguments):
+                runtime = subprocess.run(['bash', str(self.generated), *arguments],
+                                         env=environment, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, universal_newlines=True)
+                self.assertNotEqual(runtime.returncode, 0)
+                self.assertFalse(self.activation_log.exists())
+                runtime_log = self.root / 'run_workdirs/1/mytask_logs/mytask.log.fixture'
+                self.assertFalse(runtime_log.exists())
 
     def test_generated_script_rejects_changed_inputs_before_training(self):
         submitted = self.run_helper('--env', 'goarl_old', '--runs', '1', '--submit')
@@ -345,7 +422,8 @@ class ParallelFromConfigTest(unittest.TestCase):
                 original = changed.read_bytes()
                 changed.write_bytes(original + b'\n')
                 environment = dict(self.environment, PATH=os.environ['PATH'], SLURM_JOB_ID='changed')
-                runtime = subprocess.run(['bash', str(self.generated), 'goarl_old', '1'],
+                runtime = subprocess.run(['bash', str(self.generated), 'goarl_old', '1',
+                                          str(self.conda_root)],
                                          env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          universal_newlines=True)
                 self.assertNotEqual(runtime.returncode, 0)
