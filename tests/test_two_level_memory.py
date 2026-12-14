@@ -9,6 +9,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,6 +40,8 @@ except ImportError:
 
 import model
 import train as train_module
+from trainer import base as trainer_base
+from loss.two_level import option_activation_returns
 from player_util import Agent
 from shared_optim import SharedAdam
 
@@ -53,6 +56,12 @@ def make_args(**overrides):
         gamma=0.875, gamma_oracle=0.0, gamma_memory=0.875, num_options=2,
         gamma2=0.984375, gamma_oracle2=0.75, gamma_memory2=0.5,
         w_restoration_loss=1.0, monitor_s_save_interval=40,
+        model_type='A3CRules2378OracleTwoLevel',
+        gpu_ids=[-1], optimizer='Adam', amsgrad=False, distributed_step_size=[],
+        hidden_size=512, save_model_steps=0, monitor_s=True,
+        monitor_losses=True, monitor_cosine_const=True,
+        actor_input_mode='concat_memdiff', critic_input_mode='concat_memdiff',
+        use_rmsnorm=False,
     )
     for key, value in overrides.items():
         setattr(args, key, value)
@@ -90,12 +99,12 @@ def frame():
 class ModelTest(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(0)
-        self.net = model.A3CRules2378OracleTwoLevelMemory(
+        self.net = model.A3CRules2378OracleTwoLevel(
             1, SimpleNamespace(n=NUM_ACTIONS), make_args(num_options=3)
         )
 
     def test_output_shapes(self):
-        out = self.net(frame(), None)
+        out = self.net(frame(), None, None)
         self.assertEqual(out['action_logits'].shape, (1, NUM_ACTIONS))
         self.assertEqual(out['option_logits'].shape, (1, 3))
         for key in ['value', 'value_intrinsic', 'value2', 'value_intrinsic2']:
@@ -105,17 +114,18 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(out['s2'].shape, (1, 32, 4, 4))
         self.assertEqual(out['oracle1_prediction'].shape, (1, 64, 4, 4))
         self.assertEqual(out['oracle2_prediction'].shape, (1, 32, 4, 4))
-        self.assertEqual(out['memdiff_sum'].shape, (1, 64, 4, 4))
-        self.assertEqual(out['memdiff_sum2'].shape, (1, 32, 4, 4))
-        self.assertEqual(out['memdiff_count'], 1)
-        self.assertEqual(out['memdiff_count2'], 1)
+        state = out['memory_state']
+        self.assertEqual(state['memdiff_sum'].shape, (1, 64, 4, 4))
+        self.assertEqual(state['memdiff2_sum'].shape, (1, 32, 4, 4))
+        self.assertEqual(state['memdiff_count'], 1)
+        self.assertEqual(state['memdiff2_count'], 1)
 
     def test_no_memory_equals_zero_change(self):
         x = frame()
-        stored = self.net(x, None, option=1)
-        a = self.net(x, None, option=1)
+        stored = self.net(x, None, None, option_index=1)
+        a = self.net(x, None, None, option_index=1)
         # One stored frame equal to the current s1: the weight sum is 1, so memory is zero.
-        b = self.net(x, stored['s1'], stored['memdiff_count'], option=1)
+        b = self.net(x, None, None, memory_state=stored['memory_state'], option_index=1)
         self.assertTrue(torch.allclose(a['value'], b['value']))
         self.assertTrue(torch.allclose(a['action_logits'], b['action_logits']))
 
@@ -126,23 +136,28 @@ class ModelTest(unittest.TestCase):
         gamma = 0.5
         self.net.gamma_memory = gamma
 
-        norm0, sum0, count0 = self.net._normalized_memory(s0, None, 0)
+        norm0, _, state0 = self.net._memory_diffs(s0, {})
+        sum0, count0 = state0['memdiff_sum'], state0['memdiff_count']
         self.assertTrue(torch.all(norm0 == 0))
         self.assertTrue(torch.equal(sum0, s0))
         self.assertEqual(count0, 1)
 
-        norm1, sum1, count1 = self.net._normalized_memory(s1, sum0, count0)
+        norm1, _, state1 = self.net._memory_diffs(s1, state0)
+        sum1, count1 = state1['memdiff_sum'], state1['memdiff_count']
         self.assertTrue(torch.allclose(norm1, s1 - s0))
         self.assertTrue(torch.allclose(sum1, s1 + gamma * s0))
         self.assertEqual(count1, 2)
 
-        norm2, _, _ = self.net._normalized_memory(s2, sum1, count1)
+        norm2, _, _ = self.net._memory_diffs(s2, state1)
         self.assertTrue(torch.allclose(norm2, s2 - sum1 / (1.0 + gamma)))
 
     def test_memory_changes_level1_but_not_level2(self):
         x = frame()
-        a = self.net(x, None, option=0)
-        b = self.net(x, torch.randn(1, 64, 4, 4), memdiff_count=4, option=0)
+        a = self.net(x, None, None, option_index=0)
+        state = dict(memdiff_sum=torch.randn(1, 64, 4, 4), memdiff_count=4,
+                     memdiff_w=sum(self.net.gamma_memory ** j for j in range(4)),
+                     memdiff_w_prev=sum(self.net.gamma_memory ** j for j in range(3)))
+        b = self.net(x, None, None, memory_state=state, option_index=0)
         self.assertFalse(torch.allclose(a['value'], b['value']))
         self.assertFalse(torch.allclose(a['oracle1_prediction'], b['oracle1_prediction']))
         self.assertTrue(torch.allclose(a['option_logits'], b['option_logits']))
@@ -150,11 +165,14 @@ class ModelTest(unittest.TestCase):
 
     def test_level2_memory_changes_level2_only(self):
         x = frame()
-        a = self.net(x, None, option=0)
+        a = self.net(x, None, None, option_index=0)
         b = self.net(
-            x, None, option=0,
-            memdiff_sum2=torch.randn(1, 32, 4, 4),
-            memdiff_count2=4,
+            x, None, None, option_index=0,
+            memory_state=dict(
+                memdiff2_sum=torch.randn(1, 32, 4, 4), memdiff2_count=4,
+                memdiff2_w=sum(self.net.gamma_memory2 ** j for j in range(4)),
+                memdiff2_w_prev=sum(self.net.gamma_memory2 ** j for j in range(3)),
+            ),
         )
         self.assertFalse(torch.allclose(a['option_logits'], b['option_logits']))
         self.assertFalse(torch.allclose(a['value2'], b['value2']))
@@ -166,8 +184,8 @@ class ModelTest(unittest.TestCase):
 
     def test_option_is_used_and_changes_level1(self):
         x = frame()
-        a = self.net(x, None, option=0)
-        b = self.net(x, None, option=2)
+        a = self.net(x, None, None, option_index=0)
+        b = self.net(x, None, None, option_index=2)
         self.assertEqual(a['option'].item(), 0)
         self.assertEqual(b['option'].item(), 2)
         self.assertFalse(torch.allclose(a['action_logits'], b['action_logits']))
@@ -175,16 +193,16 @@ class ModelTest(unittest.TestCase):
     def test_eval_mode_picks_most_likely_option(self):
         self.net.eval()
         x = frame()
-        out = self.net(x, None)
+        out = self.net(x, None, None)
         self.assertEqual(out['option'].item(), out['option_logits'].argmax().item())
 
     def test_memory_gradient_reaches_every_stored_frame(self):
         x1 = frame().requires_grad_(True)
         x2 = frame().requires_grad_(True)
         x3 = frame().requires_grad_(True)
-        first = self.net(x1, None, option=0)
-        second = self.net(x2, first['memdiff_sum'], first['memdiff_count'], option=0)
-        third = self.net(x3, second['memdiff_sum'], second['memdiff_count'], option=0)
+        first = self.net(x1, None, None, option_index=0)
+        second = self.net(x2, None, None, memory_state=first['memory_state'], option_index=0)
+        third = self.net(x3, None, None, memory_state=second['memory_state'], option_index=0)
         third['value'].sum().backward()
         for past in (x1, x2, x3):
             self.assertIsNotNone(past.grad)
@@ -194,14 +212,16 @@ class ModelTest(unittest.TestCase):
         x1 = frame().requires_grad_(True)
         x2 = frame().requires_grad_(True)
         x3 = frame().requires_grad_(True)
-        first = self.net(x1, None, option=0)
+        first = self.net(x1, None, None, option_index=0)
         second = self.net(
-            x2, None, option=0,
-            memdiff_sum2=first['memdiff_sum2'], memdiff_count2=first['memdiff_count2'],
+            x2, None, None, option_index=0,
+            memory_state={name: value for name, value in first['memory_state'].items()
+                          if name.startswith('memdiff2_')},
         )
         third = self.net(
-            x3, None, option=0,
-            memdiff_sum2=second['memdiff_sum2'], memdiff_count2=second['memdiff_count2'],
+            x3, None, None, option_index=0,
+            memory_state={name: value for name, value in second['memory_state'].items()
+                          if name.startswith('memdiff2_')},
         )
         third['value2'].sum().backward()
         for past in (x1, x2, x3):
@@ -215,12 +235,13 @@ class OptionReturnsTest(unittest.TestCase):
         # Option 0 ended after step 1 with value 10. Batch tail value is 4.
         gamma = 0.5
         returns = [None, None]
-        r_step2 = train_module.update_option_returns(returns, 1, 2.0, gamma, torch.tensor(4.0))
+        active = [False, False]
+        r_step2 = option_activation_returns(active, returns, 1, 2.0, gamma, torch.tensor(4.0))
         self.assertAlmostEqual(r_step2.item(), 0.5 * 4 + 2)
-        r_step1 = train_module.update_option_returns(returns, 0, 0.0, gamma, torch.tensor(10.0))
+        r_step1 = option_activation_returns(active, returns, 0, 0.0, gamma, torch.tensor(10.0))
         self.assertAlmostEqual(r_step1.item(), 0.5 * 10 + 0)
         self.assertAlmostEqual(returns[1].item(), 0.5 * (0.5 * 4 + 2))
-        r_step0 = train_module.update_option_returns(returns, 0, 1.0, gamma, None)
+        r_step0 = option_activation_returns(active, returns, 0, 1.0, gamma, None)
         self.assertAlmostEqual(r_step0.item(), 0.5 * 5 + 1)
 
 
@@ -230,38 +251,46 @@ class AgentTest(unittest.TestCase):
         args = make_args(num_options=2)
         env = FakeGame(life_length=5)
         player = Agent(None, env, args, None)
-        player.model = model.A3CRules2378OracleTwoLevelMemory(1, env.action_space, args)
+        player.model = model.A3CRules2378OracleTwoLevel(1, env.action_space, args)
         player.state = torch.from_numpy(env.reset()).float()
 
         player.action_train()
-        self.assertIsNotNone(player.memdiff_sum)
-        self.assertEqual(player.memdiff_count, 1)
-        self.assertIsNotNone(player.memdiff_sum2)
-        self.assertEqual(player.memdiff_count2, 1)
-        self.assertEqual(player.memdiff_sum2.shape, (1, 32, 4, 4))
-        for _ in range(4):
-            player.action_train()
+        self.assertIsNotNone(player.memory_state['memdiff_sum'])
+        self.assertEqual(player.memory_state['memdiff_count'], 1)
+        self.assertIsNotNone(player.memory_state['memdiff2_sum'])
+        self.assertEqual(player.memory_state['memdiff2_count'], 1)
+        self.assertEqual(player.memory_state['memdiff2_sum'].shape, (1, 32, 4, 4))
+        resets = []
+        original_reset = player.reset_memory
+
+        def reset():
+            resets.append((player.memory_state['memdiff_count'],
+                           player.memory_state['memdiff2_count']))
+            original_reset()
+
+        with patch.object(player, 'reset_memory', side_effect=reset):
+            for _ in range(4):
+                player.action_train()
         self.assertTrue(player.done)
-        self.assertEqual(player.memdiff_count, 5)
-        self.assertEqual(player.memdiff_count2, 5)
-        player._clear_memory()
-        self.assertIsNone(player.memdiff_sum)
-        self.assertEqual(player.memdiff_count, 0)
-        self.assertIsNone(player.memdiff_sum2)
-        self.assertEqual(player.memdiff_count2, 0)
+        self.assertEqual(resets, [(5, 5)])
+        self.assertEqual(player.memory_state, {})
+        player.reset_memory()
+        self.assertEqual(player.memory_state, {})
 
         n = len(player.rewards)
         self.assertEqual(n, 5)
-        for name in ['log_probs', 'values', 'values_intrinsic', 'oracle1_predictions',
-                     'options', 'log_probs2', 'values2', 'values_intrinsic2',
-                     'oracle2_predictions', 'option_end_values']:
+        for name in ['log_probs', 'values', 'values_intrinsic', 'x_restoreds',
+                     'actions2', 'log_probs2', 'values2', 'values_intrinsic2',
+                     'oracle2_preds', 'option_end_values']:
             self.assertEqual(len(getattr(player, name)), n, name)
         # one extra (zero) state after the lost life
         self.assertEqual(len(player.s1_states), n + 1)
         self.assertTrue(torch.all(player.s1_states[-1] == 0))
+        self.assertEqual(len(player.s2_states), n + 1)
+        self.assertTrue(torch.all(player.s2_states[-1] == 0))
         # option-end values are filled exactly where the option changes
         for i in range(n - 1):
-            changed = player.options[i].item() != player.options[i + 1].item()
+            changed = player.actions2[i].item() != player.actions2[i + 1].item()
             self.assertEqual(player.option_end_values[i] is not None, changed)
         self.assertIsNone(player.option_end_values[-1])
 
@@ -272,27 +301,49 @@ class TrainLoopTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             args = make_args(log_dir=tmp + "/", num_steps=8, total_steps_stop=60)
             env = FakeGame(life_length=20)
-            shared_model = model.A3CRules2378OracleTwoLevelMemory(1, env.action_space, args)
-            before = [p.detach().clone() for p in shared_model.parameters()]
+            shared_model = model.A3CRules2378OracleTwoLevel(1, env.action_space, args)
+            before = {name: parameter.detach().clone()
+                      for name, parameter in shared_model.named_parameters()}
             optimizer = SharedAdam(shared_model.parameters(), lr=args.lr)
             frames_total = SimpleNamespace(value=0)
 
-            original_env = train_module.atari_env
-            train_module.atari_env = lambda env_id, env_conf, a: FakeGame(life_length=20)
-            try:
+            boundaries = []
+            original_detach = Agent.detach_memory
+
+            def detach(player):
+                counts = (player.memory_state.get('memdiff_count', 0),
+                          player.memory_state.get('memdiff2_count', 0))
+                original_detach(player)
+                self.assertEqual((player.memory_state.get('memdiff_count', 0),
+                                  player.memory_state.get('memdiff2_count', 0)), counts)
+                for value in player.memory_state.values():
+                    if torch.is_tensor(value):
+                        self.assertIsNone(value.grad_fn)
+                boundaries.append(counts)
+
+            with patch.object(trainer_base, 'atari_env', side_effect=lambda *inputs: FakeGame(life_length=20)), \
+                    patch.object(Agent, 'detach_memory', detach):
                 train_module.train(0, args, shared_model, optimizer, {}, frames_total)
-            finally:
-                train_module.atari_env = original_env
 
             self.assertGreater(frames_total.value, 60)
-            changed = [not torch.equal(b, p) for b, p in zip(before, shared_model.parameters())]
-            self.assertTrue(all(changed), "every parameter should get a gradient")
+            self.assertEqual(boundaries[:2], [(8, 8), (16, 16)])
+            self.assertIn((0, 0), boundaries)
+            self.assertFalse(args.use_rmsnorm)
+            self.assertIn('shared_encoder.rmsnorm.scale', before)
+            for name, parameter in shared_model.named_parameters():
+                if name == 'shared_encoder.rmsnorm.scale':
+                    self.assertTrue(torch.equal(before[name], parameter), name)
+                    self.assertIsNone(parameter.grad, name)
+                else:
+                    self.assertFalse(torch.equal(before[name], parameter), name)
+                    self.assertIsNotNone(parameter.grad, name)
+                    self.assertTrue(torch.isfinite(parameter.grad).all().item(), name)
 
             log_dir = os.path.join(tmp, args.experiment_name)
             with open(os.path.join(log_dir, "losses_rank0.csv")) as f:
                 rows = list(csv.reader(f))
             self.assertEqual(rows[0], ['batch_num', 'policy_loss', 'value_loss',
-                                       'restoration_loss', 'value_intrinsic_loss'])
+                                       'kld_loss', 'restoration_loss', 'value_intrinsic_loss'])
             self.assertGreater(len(rows), 5)
             for row in rows[1:]:
                 self.assertTrue(all(np.isfinite(float(v)) for v in row))

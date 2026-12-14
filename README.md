@@ -1,25 +1,31 @@
-# RL A3C Pytorch: two-level oracle agent with memory
+# RL A3C Pytorch: oracle agents with memory
 
 A3C (Asynchronous Advantage Actor-Critic) on Atari games, CPU only.
 
-The agent has two levels:
+[Глоссарий текущей реализации](GLOSSARY.md): архитектура, память, параметры gamma,
+потери и канонические модули.
+
+The active CLI supports the FutureShared OneLevel model and the TwoLevel model.
+The latter has two levels:
 
 - **Level 2** chooses an *option* (a number `0 … num_options-1`) every step.
 - **Level 1** chooses the *game action* every step. Its actor, both critics, and oracle 1 see the screen features `s1`,
   a **memory** (the normalized difference between `s1` and a discounted sum of earlier `s1`), and the current option.
 
-Each level has an actor, an external critic (game reward), an intrinsic critic (oracle reward)
+In TwoLevel, each level has an actor, an external critic (game reward), an intrinsic critic (oracle reward)
 and an oracle that guesses how its features will change. Both actors learn from their level's
-intrinsic advantage. See the top of `src/train.py` for what each part learns from.
+intrinsic advantage. OneLevel uses its external and intrinsic advantages together.
+See [GLOSSARY.md](GLOSSARY.md) and the detailed comments in `src/loss/`.
 
 ## Project Structure
 
 - `src/`
   - `main.py` - reads the config, starts the test process and the training workers
-  - `train.py` - one training worker: plays a batch, computes the losses, updates the shared model
-  - `test.py` - plays greedily with the latest weights, logs scores, saves checkpoints
-  - `model.py` - the network (`A3CRules2378OracleTwoLevelMemory`)
-  - `player_util.py` - the `Agent`: plays steps and stores what training needs
+  - `train.py` - public worker entry selecting the existing OneLevel or TwoLevel trainer
+  - `trainer/`, `loss/` - shared training lifecycle and level-specific objectives
+  - `test.py` - greedy game actions with latest weights; TwoLevel options remain sampled
+  - `models/`, `agent/` - canonical networks and collectors with explicit feature memory
+  - `model.py`, `player_util.py` - compatibility exports for canonical TwoLevel classes
   - `environment.py` - Atari wrappers (80x80 grayscale, normalized, frame skip, life = episode)
   - `shared_optim.py` - Adam with shared state for all workers
   - `utils.py` - logging, config reading, checkpoints

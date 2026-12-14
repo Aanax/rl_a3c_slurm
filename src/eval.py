@@ -1,8 +1,8 @@
 """
 eval.py — play a saved model greedily and save what it did, for draw_eval_gifs.py.
 
-The model is put in eval mode: both the option and the game action are the most
-likely ones. An episode ends when a life is lost.
+The model is put in eval mode: the game action and, for TwoLevel, the option
+are the most likely ones. An episode ends when a life is lost.
 
 Usage (local):
     python src/eval.py \\
@@ -25,6 +25,9 @@ Output files (.npy, N = number of steps):
     Vs, Vs2                 external critics, level 1/2  (N, 1)
     Vs_intrinsic, Vs_intrinsic2
                             intrinsic critics, level 1/2 (N, 1)
+
+OneLevel saves the common arrays only: Q22s, oos, Vs2 and Vs_intrinsic2 are
+absent because that model has no second-level heads.
 """
 
 from __future__ import print_function, division
@@ -44,13 +47,13 @@ import torch
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _SRC_DIR)
 
-import model as model_module
+import models as model_module
 from environment import atari_env
 
 
 def parse_args():
     """Read the command line and the .ini run config."""
-    p = argparse.ArgumentParser(description='Evaluate a two-level oracle model with memory')
+    p = argparse.ArgumentParser(description='Evaluate an oracle model with memory')
     p.add_argument('--config', required=True, help='Path to the .ini run config')
     p.add_argument('--model-path', required=True, help='Path to the .dat weights')
     p.add_argument('--num-episodes', type=int, default=1, help='Number of episodes (default: 1)')
@@ -65,13 +68,35 @@ def parse_args():
     cfg.read(cli.config)
     c = cfg['DEFAULT']
 
+    requested_model = c.get('model_type', fallback='A3CRules2378OracleTwoLevel')
+    if requested_model == 'A3CRules2378OracleTwoLevelMemory':
+        requested_model = 'A3CRules2378OracleTwoLevel'
+    if requested_model not in (
+            'A3CRules2378OracleTwoLevel',
+            'A3CRules2378OracleNoSplitSharedFutureDiffIntrinsicCritic'):
+        raise ValueError('Unsupported model_type for this entry: {!r}'.format(
+            requested_model))
+
     args = argparse.Namespace()
+    args.model_type = requested_model
+    # Match the training entry's CPU boundary instead of silently accepting a
+    # config whose Slurm allocation requests a different execution device.
+    requested_gpu_ids = c.get('gpu_ids', fallback='').strip()
+    if requested_gpu_ids and any(
+            int(value.strip()) != -1 for value in requested_gpu_ids.split(',')):
+        raise ValueError('This entry supports CPU only; gpu_ids must be -1 or empty')
+    args.gpu_ids = [-1]
     args.env = c.get('env')
     args.env_config = c.get('env_config')
     args.experiment_name = c.get('experiment_name')
-    args.num_options = c.getint('num_options')
     args.gamma_memory = c.getfloat('gamma_memory')
-    args.gamma_memory2 = c.getfloat('gamma_memory2')
+    if args.model_type == 'A3CRules2378OracleTwoLevel':
+        args.num_options = c.getint('num_options')
+        args.gamma_memory2 = c.getfloat('gamma_memory2', fallback=args.gamma_memory)
+    args.actor_input_mode = c.get('actor_input_mode', fallback='concat_memdiff')
+    args.critic_input_mode = c.get('critic_input_mode', fallback='concat_memdiff')
+    args.use_rmsnorm = c.getboolean('use_rmsnorm', fallback=False)
+    args.monitor_s = False
     args.skip_rate = c.getint('skip_rate')
     args.normalization_alpha = c.getfloat('normalization_alpha')
     args.max_episode_length = cli.max_episode_length
@@ -95,15 +120,18 @@ def load_model_and_env(args):
     with contextlib.redirect_stdout(io.StringIO()):  # hide atari_env's prints
         env = atari_env(args.env, conf, args)
 
-    net = model_module.A3CRules2378OracleTwoLevelMemory(
+    net = getattr(model_module, args.model_type)(
         env.observation_space.shape[0], env.action_space, args
     )
+    # Canonical checkpoints round-trip strictly. Old master parameter schemas
+    # are intentionally not guessed or partially loaded into this architecture.
     net.load_state_dict(torch.load(args.model_path, map_location='cpu'))
     net.eval()
 
     print(f"[eval] Env         : {args.env}")
     print(f"[eval] Actions     : {env.action_space.n}")
-    print(f"[eval] Options     : {args.num_options}")
+    if getattr(net, 'is_oracle_two_level', False):
+        print(f"[eval] Options     : {args.num_options}")
     print(f"[eval] Weights     : {args.model_path}")
     return net, env
 
@@ -111,20 +139,22 @@ def load_model_and_env(args):
 def run_evaluation(net, env, args):
     """Play the episodes and collect everything the drawing tools need."""
     all_episodes_data = []
+    is_two_level = getattr(net, 'is_oracle_two_level', False)
 
     for episode_idx in range(args.num_episodes):
         print(f"\n[eval] Episode {episode_idx + 1}/{args.num_episodes}")
         obs = env.reset()
-        memdiff_sum = None
-        memdiff_count = 0
-        memdiff_sum2 = None
-        memdiff_count2 = 0
+        # One real frame commits one next-state mapping. Bootstrap/probe calls
+        # are absent here; every new episode starts both histories empty.
+        memory_state = {}
+        hx = cx = None
 
         record = {
-            'Frames_normalized_orig': [], 'ss': [], 'Q11s': [], 'Q22s': [],
-            'aas': [], 'oos': [], 'rewards': [],
-            'Vs': [], 'Vs2': [], 'Vs_intrinsic': [], 'Vs_intrinsic2': [],
+            'Frames_normalized_orig': [], 'ss': [], 'Q11s': [],
+            'aas': [], 'rewards': [], 'Vs': [], 'Vs_intrinsic': [],
         }
+        if is_two_level:
+            record.update(Q22s=[], oos=[], Vs2=[], Vs_intrinsic2=[])
         frames_render = []
         reward_sum = 0
         step_count = 0
@@ -134,27 +164,26 @@ def run_evaluation(net, env, args):
             with torch.no_grad():
                 out = net(
                     torch.FloatTensor(obs).unsqueeze(0),
-                    memdiff_sum,
-                    memdiff_count,
-                    memdiff_sum2=memdiff_sum2,
-                    memdiff_count2=memdiff_count2,
+                    hx, cx, memory_state=memory_state,
                 )
-            memdiff_sum = out['memdiff_sum']
-            memdiff_count = out['memdiff_count']
-            memdiff_sum2 = out['memdiff_sum2']
-            memdiff_count2 = out['memdiff_count2']
+            memory_state = out['memory_state']
+            hx, cx = out['hx'], out['cx']
             action = out['action_logits'].argmax(dim=1).item()
 
             record['Frames_normalized_orig'].append(obs.copy())
-            record['ss'].append(out['s1'].numpy())
+            features = out['s1'] if is_two_level else out['shared_state']
+            record['ss'].append(features.numpy())
             record['Q11s'].append(out['action_logits'].numpy()[0])
-            record['Q22s'].append(out['option_logits'].numpy()[0])
             record['aas'].append([action])
-            record['oos'].append([out['option'].item()])
             record['Vs'].append(out['value'].numpy()[0])
-            record['Vs2'].append(out['value2'].numpy()[0])
             record['Vs_intrinsic'].append(out['value_intrinsic'].numpy()[0])
-            record['Vs_intrinsic2'].append(out['value_intrinsic2'].numpy()[0])
+            # Single-level evaluation emits only real heads, without invented
+            # option IDs or zero-filled second-level values in saved arrays.
+            if is_two_level:
+                record['Q22s'].append(out['option_logits'].numpy()[0])
+                record['oos'].append([out['option'].item()])
+                record['Vs2'].append(out['value2'].numpy()[0])
+                record['Vs_intrinsic2'].append(out['value_intrinsic2'].numpy()[0])
 
             if args.render and episode_idx % args.render_freq == 0:
                 render_frame = env.render(mode='rgb_array')
