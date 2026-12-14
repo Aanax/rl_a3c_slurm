@@ -215,6 +215,11 @@ GPU в текущем CPU-only training entry.
 Оба значения передаются generated job как runtime arguments и не зашиваются
 в script. Генерация не требует существующей установки; submit проверяет её
 activation script до создания outputs, а job проверяет его на выделенном узле.
+Обязательные **`--runs-root`** и **`--logs-root`** задают абсолютные каталоги
+immutable snapshots и общих логов. Submit допускает только прямой snapshot
+`<runs-root>/<experiment_name>` и создаёт canonical-ссылки в
+`<logs-root>/<experiment_name>/`; папки проекта не угадываются по соседним путям.
+При генерации эти каталоги могут отсутствовать, дополнительных outputs нет.
 **`--runs N`** — 1–10 отдельных jobs,
 не число workers и не автоматический seed sweep. Без `--submit` helper только
 проверяет и создаёт `slurm_scripts/our/run_from_config_X.sh`.

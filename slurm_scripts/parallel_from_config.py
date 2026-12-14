@@ -185,26 +185,35 @@ def write_script(path, content, root):
         stream.write(content)
 
 
-def submission_paths(root, experiment):
+def submission_paths(root, experiment, runs_root, logs_root):
     """Check snapshot/output guards without creating or changing any file."""
-    if root.parent.name != "rl_a3c_slurm_runs" or root.name != experiment:
-        raise ValueError("--submit requires an immutable rl_a3c_slurm_runs/<experiment_name> snapshot")
+    if root.parent != runs_root.resolve() or root.name != experiment:
+        raise ValueError("--submit requires an immutable "
+                         "<runs-root>/<experiment_name> snapshot")
     workdirs = root / "run_workdirs"
     receipt = root / ("run_ids_" + experiment + ".txt")
-    canonical = root.parent.parent / "rl_a3c_slurm/logs" / experiment
+    canonical = logs_root.resolve() / experiment
+    # Canonical links must not occupy the receipt or a run's own log tree.
+    # Otherwise preparation could collide with outputs it is about to create.
+    for path in (receipt, workdirs):
+        common = os.path.commonpath([str(path), str(canonical)])
+        if common in (str(path), str(canonical)):
+            raise ValueError("--logs-root must keep canonical logs "
+                             "separate from runtime paths")
     for path in (receipt, workdirs, canonical):
         if present(path):
             raise ValueError("refusing to reuse runtime path: " + str(path))
     return workdirs, receipt, canonical
 
 
-def submit(root, script, experiment, environment, conda_env, conda_root, count):
+def submit(root, script, experiment, environment, conda_env, conda_root,
+           runs_root, logs_root, count):
     """Submit independent jobs, preserving every successful raw receipt.
 
     Recheck guards after generation and reserve the receipt exclusively.
     Partial failures never trigger automatic retries or cancellation.
     """
-    workdirs, receipt, canonical = submission_paths(root, experiment)
+    workdirs, receipt, canonical = submission_paths(root, experiment, runs_root, logs_root)
     # Reserve the receipt before preparing outputs; a failed preparation must
     # also require inspection rather than a blind repeat of the launch.
     with receipt.open("x", encoding="utf-8") as stream:
@@ -258,6 +267,10 @@ def main():
     parser.add_argument("--env", required=True, help="Conda environment name or path")
     parser.add_argument("--conda-root", required=True, type=Path,
                         help="Absolute Conda installation prefix containing bin/activate")
+    parser.add_argument("--runs-root", required=True, type=Path,
+                        help="Absolute parent directory of immutable experiment snapshots")
+    parser.add_argument("--logs-root", required=True, type=Path,
+                        help="Absolute directory for canonical experiment log links")
     parser.add_argument("--runs", required=True, type=int, choices=range(1, 11))
     parser.add_argument("--submit", action="store_true")
     args = parser.parse_args()
@@ -266,9 +279,11 @@ def main():
                 and (args.env in (".", "..") or args.env.startswith("-")
                      or not re.fullmatch(r"[A-Za-z0-9_.-]+", args.env)))):
         parser.error("--env must be a Conda name or absolute prefix without control characters")
-    if not args.conda_root.is_absolute() or not str(args.conda_root).isprintable():
-        parser.error("--conda-root must be an absolute installation prefix "
-                     "without control characters")
+    for name in ("conda_root", "runs_root", "logs_root"):
+        path = getattr(args, name)
+        if not path.is_absolute() or not str(path).isprintable():
+            parser.error("--%s must be an absolute path without control characters" %
+                         name.replace("_", "-"))
     config_path = args.config.resolve()
     root, resources, experiment, environment, env_path = load_inputs(config_path)
     script = root / "slurm_scripts/our" / ("run_from_config_" + experiment + ".sh")
@@ -278,12 +293,12 @@ def main():
         activation = args.conda_root / "bin/activate"
         if not activation.is_file() or not os.access(activation, os.R_OK):
             raise ValueError("--conda-root must contain readable bin/activate")
-        submission_paths(root, experiment)
+        submission_paths(root, experiment, args.runs_root, args.logs_root)
     write_script(script, render(root, config_path, resources, experiment, env_path), root)
     print("Slurm script: " + str(script))
     if args.submit:
         return submit(root, script, experiment, environment,
-                      args.env, args.conda_root, args.runs)
+                      args.env, args.conda_root, args.runs_root, args.logs_root, args.runs)
     return 0
 
 

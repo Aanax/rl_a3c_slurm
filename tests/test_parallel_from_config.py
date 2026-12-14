@@ -21,7 +21,9 @@ class ParallelFromConfigTest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.folder = Path(self.temporary.name)
         self.base = self.folder / "base's directory"
-        self.root = self.base / 'rl_a3c_slurm_runs' / 'launcher_fixture'
+        self.runs_root = self.base / 'experiment snapshots'
+        self.logs_root = self.folder / "different project's log archive"
+        self.root = self.runs_root / 'launcher_fixture'
         for relative in ('configs', 'src', 'slurm_scripts/our'):
             (self.root / relative).mkdir(parents=True, exist_ok=True)
         (self.root / 'src/main.py').write_text('import sys\nsys.exit(23)\n')
@@ -72,16 +74,21 @@ class ParallelFromConfigTest(unittest.TestCase):
                                 MOCK_SBATCH_COUNT=str(self.count), MOCK_SBATCH_CALLS=str(self.calls))
         self.generated = self.root / 'slurm_scripts/our/run_from_config_launcher_fixture.sh'
         self.receipt = self.root / 'run_ids_launcher_fixture.txt'
-        self.canonical = self.base / 'rl_a3c_slurm/logs/launcher_fixture'
+        self.canonical = self.logs_root / 'launcher_fixture'
 
     def write_config(self):
         with self.config_path.open('w') as stream:
             self.config.write(stream)
 
-    def run_helper(self, *options, config_path=None, include_conda_root=True):
+    def run_helper(self, *options, config_path=None, include_conda_root=True,
+                   include_output_roots=True):
         command = [sys.executable, str(HELPER), str(config_path or self.config_path), *options]
         if include_conda_root and '--conda-root' not in options:
             command.extend(['--conda-root', str(self.conda_root)])
+        if include_output_roots:
+            for flag, path in (('--runs-root', self.runs_root), ('--logs-root', self.logs_root)):
+                if flag not in options:
+                    command.extend([flag, str(path)])
         return subprocess.run(
             command,
             env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -117,6 +124,85 @@ class ParallelFromConfigTest(unittest.TestCase):
                                    '--env', 'another_env', '--runs', '1')
         self.assertEqual(repeated.returncode, 0, repeated.stderr)
         self.assertEqual(self.generated.read_text(), script)
+
+    def test_canonical_logs_use_the_explicit_roots(self):
+        logs_root = self.folder / "another project's aggregated logs"
+        result = self.run_helper('--runs-root', str(self.root.parent),
+                                 '--logs-root', str(logs_root),
+                                 '--env', 'goarl_old', '--runs', '1', '--submit')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reward_log = logs_root / 'launcher_fixture/PongNoFrameskip-v4_log_1'
+        self.assertTrue(reward_log.is_symlink())
+        expected_log = self.root / 'run_workdirs/1/logs/launcher_fixture/PongNoFrameskip-v4_log_1'
+        self.assertEqual(reward_log.resolve(), expected_log)
+        self.assertFalse(self.canonical.exists())
+
+    def test_requires_absolute_printable_output_roots(self):
+        options = ('--env', 'goarl_old', '--runs', '1')
+        incomplete = ((), ('--runs-root', str(self.runs_root)),
+                      ('--logs-root', str(self.logs_root)))
+        for roots in incomplete:
+            with self.subTest(roots=roots):
+                result = self.run_helper(*options, *roots, include_output_roots=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.generated.exists())
+                self.assertEqual(self.recorded_calls(), [])
+        for flag in ('--runs-root', '--logs-root'):
+            for invalid in ('', 'relative/root', '/invalid\nroot'):
+                with self.subTest(flag=flag, invalid=invalid):
+                    result = self.run_helper(*options, flag, invalid)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(self.generated.exists())
+                    self.assertEqual(self.recorded_calls(), [])
+
+    def test_generation_does_not_create_or_embed_output_roots(self):
+        runs_root = self.folder / "unavailable snapshots' parent"
+        logs_root = self.folder / "unavailable project's logs"
+        result = self.run_helper('--runs-root', str(runs_root),
+                                 '--logs-root', str(logs_root),
+                                 '--env', 'goarl_old', '--runs', '1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        content = self.generated.read_bytes()
+        self.assertFalse(runs_root.exists())
+        self.assertFalse(logs_root.exists())
+        self.assertNotIn(str(runs_root), content.decode())
+        self.assertNotIn(str(logs_root), content.decode())
+        repeated = self.run_helper('--env', 'goarl_old', '--runs', '1')
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(self.generated.read_bytes(), content)
+
+    def test_declared_snapshot_root_rejects_mismatches_and_symlink_escape(self):
+        alias = self.folder / 'declared snapshots'
+        alias.mkdir()
+        (alias / 'launcher_fixture').symlink_to(self.root, target_is_directory=True)
+        cases = (
+            (self.folder / 'wrong snapshots', self.config_path),
+            (alias, alias / 'launcher_fixture/configs' / self.config_path.name),
+        )
+        for runs_root, config_path in cases:
+            with self.subTest(runs_root=str(runs_root)):
+                result = self.run_helper('--runs-root', str(runs_root),
+                                         '--env', 'goarl_old', '--runs', '1', '--submit',
+                                         config_path=config_path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('<runs-root>/<experiment_name>', result.stderr)
+                self.assertFalse(self.generated.exists())
+                self.assertFalse(self.receipt.exists())
+                self.assertFalse((self.root / 'run_workdirs').exists())
+                self.assertFalse(self.canonical.exists())
+                self.assertEqual(self.recorded_calls(), [])
+
+    def test_canonical_logs_cannot_overlap_other_runtime_paths(self):
+        for logs_root in (self.root / 'run_workdirs', self.receipt):
+            with self.subTest(logs_root=str(logs_root)):
+                result = self.run_helper('--logs-root', str(logs_root),
+                                         '--env', 'goarl_old', '--runs', '1', '--submit')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('separate from runtime paths', result.stderr)
+                self.assertFalse(self.generated.exists())
+                self.assertFalse(self.receipt.exists())
+                self.assertFalse((self.root / 'run_workdirs').exists())
+                self.assertEqual(self.recorded_calls(), [])
 
     def test_requires_an_absolute_printable_conda_installation_prefix(self):
         options = ('--env', 'goarl_old', '--runs', '1')
@@ -181,7 +267,8 @@ class ParallelFromConfigTest(unittest.TestCase):
             ('slurm', 'cpus_per_task', None), ('slurm', 'cpus_per_task', '0'),
             ('slurm', 'partition', 'cpu;unsafe'), ('slurm', 'time', '00:00:00'),
             ('DEFAULT', 'gpu_ids', '0'), ('DEFAULT', 'gpu_ids', '-1,0'),
-            ('DEFAULT', 'experiment_name', '../outside'), ('DEFAULT', 'env', '../outside'),
+            ('DEFAULT', 'experiment_name', '../outside'), ('DEFAULT', 'experiment_name', '.'),
+            ('DEFAULT', 'experiment_name', '..'), ('DEFAULT', 'env', '../outside'),
         )
         for section, key, value in invalid:
             with self.subTest(section=section, key=key, value=value):

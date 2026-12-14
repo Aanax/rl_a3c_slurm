@@ -25,10 +25,18 @@ Conda environment передавать отдельно через `--env`: им
 в INI или generated script. Оба значения передаются job как runtime arguments:
 `ENV RUN_ID CONDA_ROOT`.
 
+Каталоги размещения также передавать явно: обязательный `--runs-root` задаёт
+абсолютный родительский каталог immutable snapshots, а `--logs-root` — абсолютный
+каталог общих ссылок на логи. Имена проекта и родительской папки snapshots
+произвольны; значений по умолчанию, зависящих от машины, нет. Общие логи попадут
+в `<logs-root>/X/`. Для `scripts/plot_trainings.sh` этот root должен совпадать
+с `${REMOTE_ROOT}/logs`; само `REMOTE_ROOT` можно передать reader-скрипту извне.
+
 ## Подготовка и submit
 
 ```bash
 python3 slurm_scripts/parallel_from_config.py configs/run_config_X.ini \
+  --runs-root /absolute/path/to/snapshots --logs-root /absolute/path/to/project/logs \
   --conda-root /absolute/path/to/conda --env goarl_old --runs 10
 ```
 
@@ -39,10 +47,14 @@ byte-identical content; изменённый файл не перезаписы�
 На стадии генерации установка Conda может отсутствовать. Перед `--submit`
 helper проверяет наличие читаемого `<conda-root>/bin/activate` до создания runtime
 outputs; generated job повторяет эту проверку на выделенном узле.
+Каталоги `--runs-root` и `--logs-root` на стадии генерации также могут отсутствовать:
+helper не создаёт их и не зашивает в generated script.
 
 После разрешения запуска указать config внутри проверенного immutable
-`rl_a3c_slurm_runs/X` snapshot и повторить команду с `--submit`. Helper не создаёт
-и не развёртывает code snapshot. Сверить точные hashes source/config/env JSON,
+`<runs-root>/X` snapshot и повторить команду с `--submit`. Разрешён только прямой
+дочерний snapshot этого root с именем `experiment_name`; разрешение symlinks не
+должно уводить snapshot за его пределы. Helper не создаёт и не развёртывает code
+snapshot. Сверить точные hashes source/config/env JSON,
 включая dirty/untracked содержимое: одного Git HEAD недостаточно. Generated job
 проверяет эти inputs перед обучением и вызывает `src/main.py CONFIG_PATH RUN_ID`.
 Не запускать direct sbatch или ad hoc loops вместо общего helper.
@@ -72,7 +84,8 @@ seed offset. Для seed sweep нужен отдельно согласован�
 
 Submit создаёт изолированные `run_workdirs/<run_id>` с `logs/<X>`,
 `trained_models`, `mytask_logs` и symlink `configs` на snapshot. Canonical reward logs
-связаны с этими workdirs. Это runtime outputs, не дополнительные launch inputs.
+в `<logs-root>/X/` связаны с этими workdirs. Их путь не должен пересекаться с receipt
+или `run_workdirs`. Это runtime outputs, не дополнительные launch inputs.
 
 Receipt `run_ids_X.txt` сохраняет точные raw ответы `sbatch --parsable`, включая
 `;cluster`. Проверять отсутствие receipt, workdirs и canonical logs, включая
