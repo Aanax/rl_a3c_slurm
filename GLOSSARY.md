@@ -78,8 +78,8 @@
 а текущую награду получает только исполняемая option.
 
 **Внешний return L2** строится по всему rollout, через смены options:
-`R2 = gamma2 * R2_next + (1 - gamma) * R1`.
-Здесь награда L2 использует полный `R1`, а не только reward среды на этом шаге.
+`R2 = gamma2 * R2_next + (1 - gamma) * V1`.
+`V1` — внешнее значение option, которая исполнила этот шаг.
 
 **Oracle** предсказывает изменение признаков, а не внешнюю награду.
 Обычный target имеет вид `G_t = delta_s_t + gamma_oracle * detach(G_next)`;
@@ -117,7 +117,7 @@ losses, oracle loss и `kld_loss`. Сами value losses уже содержат
 
 | Параметры | Что дисконтируют |
 | --- | --- |
-| `gamma`, `gamma2` | Returns соответствующего уровня; также задают масштабы intrinsic rewards и `(1 - gamma) * R1` для L2. |
+| `gamma`, `gamma2` | Returns соответствующего уровня; также задают масштабы intrinsic rewards и `(1 - gamma) * V1` для L2. |
 | `gamma_oracle`, `gamma_oracle2` | Будущие изменения признаков в targets соответствующих oracles. |
 | `gamma_memory`, `gamma_memory2` | Историю признаков в memdiff соответствующего уровня. |
 

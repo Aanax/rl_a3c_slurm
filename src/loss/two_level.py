@@ -158,8 +158,8 @@ def compute_losses(args, player, R_intrinsic2, oracle_bootstrap, oracle2_bootstr
     environment step, but only the executing option receives that reward.
     The first backward visit uses the batch tail or its option-ending plug.
     Level-two external return instead traverses the whole batch:
-    R2 = gamma2 * R2 + (1 - gamma) * R1. Its reward uses the full R1 return,
-    not the sampled environment reward or a detached level-one prediction.
+    R2 = gamma2 * R2 + (1 - gamma) * V1. V1 is the external value of the
+    option that executed this step.
 
     Oracle one accumulates s1[next] - s1[current] with gamma_oracle until an
     option/episode boundary. A switch uses the old-option oracle plug; a
@@ -236,9 +236,11 @@ def compute_losses(args, player, R_intrinsic2, oracle_bootstrap, oracle2_bootstr
         delta_t = advantage.detach()
 
         # --- Level 2 external critic ------------------------------------
-        # Its reward is the full level-one return scaled by (1 - gamma),
-        # integrated across the whole batch rather than cut at option switches.
-        R2 = args.gamma2 * R2 + (1.0 - args.gamma) * R1
+        # Reward is V1 of the option that played this step, not R1 and not
+        # the value stored where a previous option stopped. Detach so the
+        # level-2 critic does not train that level-1 head.
+        playing_value = player.values[i].detach()
+        R2 = args.gamma2 * R2 + (1.0 - args.gamma) * playing_value
         advantage2 = R2 - player.values2[i]
         delta2 = advantage2.detach()
         value_loss2 = value_loss2 + 0.5 * advantage2.pow(2)
