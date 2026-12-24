@@ -11,6 +11,10 @@
 # EXPERIMENT is the folder under logs/ on ki. A logs/ prefix is optional.
 # The baseline line defaults to Hierarchial_v2_train_steps_4_100.
 # The png defaults to plots/train_curves.png.
+# REMOTE_ROOT is the parent of logs/ (default: /s/ls4/users/aamore/rl_a3c_pytorch).
+# BASELINE_REMOTE_ROOT is that parent for the baseline only, when it lives elsewhere.
+# rsync follows symlinks, so the canonical links from parallel_from_config.py
+# are copied as the reward files.
 
 set -euo pipefail
 
@@ -31,6 +35,8 @@ usage() {
   say "  --baseline    line to compare against (default: Hierarchial_v2_train_steps_4_100)"
   say "  --min-frames  drop runs shorter than this (default: 2000000)"
   say "  --out         png path (default: plots/train_curves.png)"
+  say "  REMOTE_ROOT   parent of logs/ on ki (default: /s/ls4/users/aamore/rl_a3c_pytorch)"
+  say "  BASELINE_REMOTE_ROOT  parent of the baseline logs, if it is not REMOTE_ROOT"
 }
 
 ssh_ki() {
@@ -70,19 +76,20 @@ normalize_name() {
 
 sync_logs() {
   local name="$1"
+  local remote_root="${2:-$REMOTE_ROOT}"
   local local_dir="${ROOT}/logs/${name}"
   require_experiment_name "$name"
-  if ! ssh_ki "test -d '${REMOTE_ROOT}/logs/${name}'"; then
-    echo "No ${REMOTE_ROOT}/logs/${name} on ${REMOTE_HOST}" >&2
+  if ! ssh_ki "test -d '${remote_root}/logs/${name}'"; then
+    echo "No ${remote_root}/logs/${name} on ${REMOTE_HOST}" >&2
     exit 1
   fi
   mkdir -p "${local_dir}"
-  say "Syncing logs/${name}"
-  rsync -a \
+  say "Syncing ${remote_root}/logs/${name}"
+  rsync -aL \
     --include='*log*' \
     --exclude='*' \
     -e "${RSYNC_RSH}" \
-    "${REMOTE_HOST}:${REMOTE_ROOT}/logs/${name}/" \
+    "${REMOTE_HOST}:${remote_root}/logs/${name}/" \
     "${local_dir}/"
 }
 
@@ -146,7 +153,7 @@ main() {
 
   trap 'ssh -i "${SSH_KEY}" -o ControlPath="${SSH_CONTROL_PATH}" -O exit "${REMOTE_HOST}" 2>/dev/null || true' EXIT
 
-  sync_logs "$baseline"
+  sync_logs "$baseline" "${BASELINE_REMOTE_ROOT:-$REMOTE_ROOT}"
   local synced=" ${baseline} "
   local added=" "
   local exp_args=()

@@ -35,6 +35,7 @@ SERIES_COLORS = (
 def main() -> None:
     """Load local experiment logs and save the comparison figure."""
     args = _parse_args()
+    labels = _label_overrides(args.label)
     baseline_dir = args.baseline.expanduser().resolve()
     experiment_dirs = _experiment_dirs(args.experiments, baseline_dir)
 
@@ -44,7 +45,7 @@ def main() -> None:
     _draw_folder(
         axis,
         baseline_dir,
-        _legend_label(baseline_dir),
+        _legend_label(baseline_dir, labels),
         BASELINE_COLOR,
         BASELINE_BAND_ALPHA,
         args.min_frames,
@@ -55,7 +56,7 @@ def main() -> None:
         _draw_folder(
             axis,
             experiment_dir,
-            _legend_label(experiment_dir),
+            _legend_label(experiment_dir, labels),
             color,
             SERIES_BAND_ALPHA,
             args.min_frames,
@@ -101,6 +102,13 @@ def _parse_args() -> argparse.Namespace:
         type=int,
         default=NUM_POINTS,
         help="Points on the shared frame grid (default: 500).",
+    )
+    parser.add_argument(
+        "--label",
+        action="append",
+        default=[],
+        metavar="NAME=TEXT",
+        help="Legend text for one logs folder name. Repeat for several folders.",
     )
     args = parser.parse_args()
     if args.min_frames < 0:
@@ -202,8 +210,37 @@ def _log_files(log_dir: Path) -> list[Path]:
     return files
 
 
-def _legend_label(log_dir: Path) -> str:
-    """Folder name plus gamor_<gamma_oracle2> when the log records it."""
+def _label_overrides(pairs: list[str]) -> dict[str, str]:
+    """Map a logs folder name to legend text.
+
+    Args:
+        pairs: ``NAME=TEXT`` items. ``TEXT`` may itself contain ``=``.
+
+    Returns:
+        Folder name to legend text.
+    """
+    overrides = {}
+    for pair in pairs:
+        name, separator, text = pair.partition("=")
+        if not separator or not name or not text:
+            _fail(f"Label must be NAME=TEXT: {pair}")
+        overrides[name] = text
+    return overrides
+
+
+def _legend_label(log_dir: Path, labels: dict[str, str]) -> str:
+    """Return the legend text for one logs folder.
+
+    Args:
+        log_dir: Directory of one experiment's reward logs.
+        labels: Explicit texts keyed by folder name.
+
+    Returns:
+        The override, or the folder name plus ``gamor_<gamma_oracle2>``.
+    """
+    override = labels.get(log_dir.name)
+    if override is not None:
+        return override
     value = _gamma_oracle2(log_dir)
     if value is None:
         return log_dir.name
