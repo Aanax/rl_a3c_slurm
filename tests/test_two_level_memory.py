@@ -190,6 +190,62 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(b['option'].item(), 2)
         self.assertFalse(torch.allclose(a['action_logits'], b['action_logits']))
 
+    def test_each_option_has_its_own_level1_critic_heads(self):
+        self.assertEqual(len(self.net.critic_linears), 3)
+        self.assertEqual(len(self.net.critic_linears_intrinsic), 3)
+        self.assertFalse(hasattr(self.net, 'critic_linear'))
+        self.assertFalse(hasattr(self.net, 'critic_linear_intrinsic'))
+        critic_dim = self.net._critic_branch_channels() * 16
+        actor_dim = self.net._actor_branch_channels() * 16
+        for head in self.net.critic_linears:
+            self.assertEqual(head.in_features, critic_dim)
+            self.assertEqual(head.out_features, 1)
+        for head in self.net.critic_linears_intrinsic:
+            self.assertEqual(head.in_features, actor_dim)
+            self.assertEqual(head.out_features, 1)
+
+    def test_selected_option_uses_only_its_critic_heads(self):
+        x = frame()
+        with torch.no_grad():
+            for index, head in enumerate(self.net.critic_linears):
+                head.weight.zero_()
+                head.bias.fill_(float(index + 1))
+            for index, head in enumerate(self.net.critic_linears_intrinsic):
+                head.weight.zero_()
+                head.bias.fill_(float(10 + index))
+        first = self.net(x, None, None, option_index=0)
+        second = self.net(x, None, None, option_index=2)
+        self.assertAlmostEqual(first['value'].item(), 1.0)
+        self.assertAlmostEqual(second['value'].item(), 3.0)
+        self.assertAlmostEqual(first['value_intrinsic'].item(), 10.0)
+        self.assertAlmostEqual(second['value_intrinsic'].item(), 12.0)
+
+    def test_backward_reaches_only_the_played_option_heads(self):
+        out = self.net(frame(), None, None, option_index=1)
+        (out['value'].sum() + out['value_intrinsic'].sum()).backward()
+        for index in range(3):
+            external_grad = self.net.critic_linears[index].weight.grad
+            intrinsic_grad = self.net.critic_linears_intrinsic[index].weight.grad
+            if index == 1:
+                self.assertIsNotNone(external_grad)
+                self.assertIsNotNone(intrinsic_grad)
+            else:
+                self.assertIsNone(external_grad)
+                self.assertIsNone(intrinsic_grad)
+
+    def test_old_shared_critic_checkpoint_is_rejected(self):
+        state = self.net.state_dict()
+        for name in list(state):
+            if name.startswith('critic_linears.') or name.startswith(
+                    'critic_linears_intrinsic.'):
+                del state[name]
+        state['critic_linear.weight'] = torch.zeros(1, 4)
+        state['critic_linear.bias'] = torch.zeros(1)
+        state['critic_linear_intrinsic.weight'] = torch.zeros(1, 4)
+        state['critic_linear_intrinsic.bias'] = torch.zeros(1)
+        with self.assertRaises(RuntimeError):
+            self.net.load_state_dict(state)
+
     def test_eval_mode_picks_most_likely_option(self):
         self.net.eval()
         x = frame()
@@ -330,14 +386,24 @@ class TrainLoopTest(unittest.TestCase):
             self.assertIn((0, 0), boundaries)
             self.assertFalse(args.use_rmsnorm)
             self.assertIn('shared_encoder.rmsnorm.scale', before)
+            played_heads = 0
             for name, parameter in shared_model.named_parameters():
                 if name == 'shared_encoder.rmsnorm.scale':
                     self.assertTrue(torch.equal(before[name], parameter), name)
                     self.assertIsNone(parameter.grad, name)
+                elif name.startswith('critic_linears.') or name.startswith(
+                        'critic_linears_intrinsic.'):
+                    if parameter.grad is None:
+                        self.assertTrue(torch.equal(before[name], parameter), name)
+                    else:
+                        played_heads += 1
+                        self.assertFalse(torch.equal(before[name], parameter), name)
+                        self.assertTrue(torch.isfinite(parameter.grad).all().item(), name)
                 else:
                     self.assertFalse(torch.equal(before[name], parameter), name)
                     self.assertIsNotNone(parameter.grad, name)
                     self.assertTrue(torch.isfinite(parameter.grad).all().item(), name)
+            self.assertGreater(played_heads, 0)
 
             log_dir = os.path.join(tmp, args.experiment_name)
             with open(os.path.join(log_dir, "losses_rank0.csv")) as f:

@@ -20,21 +20,25 @@ import models as model
 
 
 def _ensure_shared_grads(model, shared_model, gpu=False):
-    """Retain this trainer family's original CPU/GPU gradient transfer.
+    """Copy or alias worker gradients onto the shared model.
 
-    Master utils.ensure_shared_grads has only a two-argument interface. Keep
-    this private implementation local instead of changing the master utility.
-    CPU shares gradient pointers and retains the existing early return; GPU
-    copies gradients to CPU shared parameters, as in the source implementation.
+    A level-one option head can be unused for a whole rollout, so its
+    gradient stays absent until that option is played. CPU links a shared
+    parameter the first time the worker produces its gradient, and clears
+    the shared gradient when the worker gradient is absent. GPU copies the
+    current worker gradient, or clears the shared gradient when it is absent.
     """
     for param, shared_param in zip(model.parameters(),
                                    shared_model.parameters()):
-        if shared_param.grad is not None and not gpu:
-            return
-        elif not gpu:
+        if gpu:
+            if param.grad is None:
+                shared_param._grad = None
+            else:
+                shared_param._grad = param.grad.cpu()
+        elif param.grad is None:
+            shared_param._grad = None
+        elif shared_param.grad is None:
             shared_param._grad = param.grad
-        else:
-            shared_param._grad = param.grad.cpu()
 
 
 class BaseTrainer:
@@ -293,7 +297,20 @@ class BaseTrainer:
                     if param.grad is not None:
                         param.grad.detach_()
                         param.grad.zero_()
-                total_loss.backward()
+                touched = set()
+                handles = []
+                for param in player.model.parameters():
+                    handles.append(param.register_hook(
+                        lambda grad, key=id(param): touched.add(key) or grad
+                    ))
+                try:
+                    total_loss.backward()
+                finally:
+                    for handle in handles:
+                        handle.remove()
+                for param in player.model.parameters():
+                    if id(param) not in touched:
+                        param.grad = None
                 _ensure_shared_grads(
                     player.model, self.shared_model, gpu=self.gpu_id >= 0,
                 )

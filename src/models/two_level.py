@@ -39,11 +39,13 @@ class A3CRules2378OracleTwoLevel(A3CRules2378OracleNoSplitSharedDiffIntrinsicCri
 
     The encoder emits s1 [B, 64, 4, 4]; level2_encoder produces
     s2 [B, 32, 4, 4]. Each level concatenates its own memory difference when
-    the selected branch mode requests it. Level-one actor, both critics and
-    oracle additionally receive the detached option one-hot. Level-two
-    actor, critics and oracle read their own routed features without that
-    one-hot. Oracle predictions retain target widths 64 and 32 respectively,
-    even when memory concatenation doubles input channels.
+    the selected branch mode requests it. Level-one actor and oracle
+    additionally receive the detached option one-hot. Each option has its
+    own level-one external critic head and intrinsic critic head; those
+    heads read routed features without the one-hot. Level-two actor,
+    critics and oracle read their own routed features without that one-hot.
+    Oracle predictions retain target widths 64 and 32 respectively, even
+    when memory concatenation doubles input channels.
 
     The named output extends the common one-level fields with value2,
     option_logits, option, value_intrinsic2, s1, s2 and oracle2_prediction.
@@ -83,17 +85,50 @@ class A3CRules2378OracleTwoLevel(A3CRules2378OracleNoSplitSharedDiffIntrinsicCri
         self._init_branch_conv(self.oracle1_head)
         self._init_branch_conv(self.oracle2_head)
         self.actor_linear = nn.Linear(actor_dim + self.num_options, action_space.n)
-        self.critic_linear = nn.Linear(critic_dim + self.num_options, 1)
-        self.critic_linear_intrinsic = nn.Linear(actor_dim + self.num_options, 1)
+        del self.critic_linear
+        del self.critic_linear_intrinsic
+        self.critic_linears = self._option_critic_heads(critic_dim)
+        self.critic_linears_intrinsic = self._option_critic_heads(actor_dim)
         self.actor_linear2 = nn.Linear(actor2_channels * 16, self.num_options)
         self.critic_linear2 = nn.Linear(critic2_channels * 16, 1)
         self.critic_linear_intrinsic2 = nn.Linear(actor2_channels * 16, 1)
         _init_level_linear(self.actor_linear, 0.01)
-        _init_level_linear(self.critic_linear, 1.0)
-        _init_level_linear(self.critic_linear_intrinsic, 1.0)
         _init_level_linear(self.actor_linear2, 0.01)
         _init_level_linear(self.critic_linear2, 1.0)
         _init_level_linear(self.critic_linear_intrinsic2, 1.0)
+
+    def _option_critic_heads(self, in_features):
+        """Build one level-one critic head per option.
+
+        Args:
+            in_features: Flattened branch width without the option one-hot.
+
+        Returns:
+            Module list of ``num_options`` linear heads.
+        """
+        heads = nn.ModuleList(
+            nn.Linear(in_features, 1) for _ in range(self.num_options)
+        )
+        for head in heads:
+            _init_level_linear(head, 1.0)
+        return heads
+
+    def _selected_option_value(self, heads, features, option_index):
+        """Evaluate only the critic head of the selected option.
+
+        Args:
+            heads: Per-option linear heads.
+            features: Flattened branch features, shape ``[B, C]``.
+            option_index: Selected option, shape ``[B, 1]``.
+
+        Returns:
+            Value of the selected option, shape ``[B, 1]``.
+        """
+        selected = []
+        for row in range(features.size(0)):
+            option_id = int(option_index[row].item())
+            selected.append(heads[option_id](features[row:row + 1]))
+        return torch.cat(selected, dim=0)
 
     def _level2_inputs(self, shared, memory_state):
         """Route level-two features and return updated independent history.
@@ -159,7 +194,10 @@ class A3CRules2378OracleTwoLevel(A3CRules2378OracleNoSplitSharedDiffIntrinsicCri
             Expected external value, shape ``[B, 1]``.
         """
         probs = F.softmax(logits2, dim=1)
-        return self.critic_linear(torch.cat([critic_flat, probs], dim=1))
+        values = []
+        for head in self.critic_linears:
+            values.append(head(critic_flat))
+        return (probs * torch.cat(values, dim=1)).sum(dim=1, keepdim=True)
 
     def _oracle_output(self, actor_feat):
         """Skip the option-conditioned oracle until the one-hot exists.
@@ -211,22 +249,26 @@ class A3CRules2378OracleTwoLevel(A3CRules2378OracleNoSplitSharedDiffIntrinsicCri
             self.marginal_external_value = self._expected_external_value(
                 critic_flat, logits2,
             ).detach()
-        # Level-1 heads and oracle 1 see the option. Oracle 2 already ran without it.
-        # The selected option is fixed conditioning, not a policy-gradient path.
+        # Level-1 actor and oracle 1 see the option. Critic heads are selected by it.
+        # Oracle 2 already ran without the option. The selected option is fixed
+        # conditioning, not a policy-gradient path.
         option_onehot, option_index = self._option_onehot(logits2, option_index)
         actor_features = actor_flat.reshape(shared.size(0), -1, 4, 4)
         pred_s1 = self._oracle1_with_option(actor_features, option_onehot)
         actor_in = torch.cat([actor_flat, option_onehot], dim=1)
-        critic_in = torch.cat([critic_flat, option_onehot], dim=1)
         hx = torch.Tensor([0])
         cx = torch.Tensor([0])
         return {
-            'value': self.critic_linear(critic_in),
+            'value': self._selected_option_value(
+                self.critic_linears, critic_flat, option_index,
+            ),
             'action_logits': self.actor_linear(actor_in),
             'hx': hx,
             'cx': cx,
             'oracle1_prediction': pred_s1,
-            'value_intrinsic': self.critic_linear_intrinsic(actor_in),
+            'value_intrinsic': self._selected_option_value(
+                self.critic_linears_intrinsic, actor_flat, option_index,
+            ),
             'kl': None,
             'memory_state': next_state,
             'value2': value2,
