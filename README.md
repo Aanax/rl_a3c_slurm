@@ -6,7 +6,12 @@ A3C (Asynchronous Advantage Actor-Critic) on Atari games, CPU only.
 потери и канонические модули.
 
 The active CLI supports the FutureShared OneLevel model and the TwoLevel model.
-The latter has two levels:
+It also supports `A3CRules2378NoOracleNoSplitSharedDiff`, a direct-action A3C
+with an external critic and no oracle, intrinsic critic or option policy.
+Use `configs/run_config_one_level_pong_deterministic_20261222.ini` for the
+PongDeterministic-v4 baseline with gamma 0.875. Evaluation saves its real
+action/value arrays and omits absent intrinsic values and feature targets.
+TwoLevel has two levels:
 
 - **Level 2** chooses an *option* (a number `0 … num_options-1`) every step.
 - **Level 1** chooses the *game action* every step. Its actor, both critics, and oracle 1 see the screen features `s1`,
@@ -14,8 +19,33 @@ The latter has two levels:
 
 In TwoLevel, each level has an actor, an external critic (game reward), an intrinsic critic (oracle reward)
 and an oracle that guesses how its features will change. Both actors learn from their level's
-intrinsic advantage. OneLevel uses its external and intrinsic advantages together.
+intrinsic advantage. FutureShared OneLevel uses its external and intrinsic advantages together.
 See [GLOSSARY.md](GLOSSARY.md) and the detailed comments in `src/loss/`.
+
+Set `model_type = A3CRules2378OracleTwoLevelNonCompositeCritics` in a TwoLevel config
+for independent external and intrinsic critic heads for each option at both
+levels. Level one selects V_o(s) by option from heads with independent feature
+weights and biases, without an option input. This scalar is used for critic
+regression, actor/oracle baselines and bootstraps. Level two regresses the
+selected option Q and uses policy-weighted values with detached probabilities
+for baselines and bootstraps. Return formulas stay the same. This variant requires its own
+checkpoints because its critic parameter shapes differ from the default model.
+
+`A3CRules2378OracleTwoLevelNonCompositeCriticsL1` keeps the same independent
+option heads at level one and uses one scalar head for each level-two critic
+(external and intrinsic). Its option actor still chooses from `num_options`.
+Select it with `configs/run_config_oracle_two_level_noncomposite_l1_20261222.ini`.
+This config uses `PongDeterministic-v4`. Its `skip_rate=4` setting is retained,
+while the project's `MaxAndSkipEnv` wrapper applies only to NoFrameskip IDs.
+The baseline and the Dec19 `NonCompositeCritics` checkpoint schemas are preserved;
+the L1 variant requires its own checkpoints.
+
+L1 evaluation additionally saves `Vs_options.npy` and `Vs_intrinsic_options.npy`
+with one column per option, computed in the same forward as the selected
+scalar values. Existing scalar arrays and checkpoint parameters are preserved.
+The standard critic visualization uses these columns when present, marks the
+active option, keeps scalar L2 critics, and shows `softmax(Q22s)` as option
+probabilities. Older evaluation files retain their existing three-panel view.
 
 ## Project Structure
 

@@ -37,6 +37,9 @@ if requested_model == 'A3CRules2378OracleTwoLevelMemory':
     requested_model = 'A3CRules2378OracleTwoLevel'
 if requested_model not in (
         'A3CRules2378OracleTwoLevel',
+        'A3CRules2378OracleTwoLevelNonCompositeCritics',
+        'A3CRules2378OracleTwoLevelNonCompositeCriticsL1',
+        'A3CRules2378NoOracleNoSplitSharedDiff',
         'A3CRules2378OracleNoSplitSharedFutureDiffIntrinsicCritic'):
     raise ValueError('Unsupported model_type for this entry: {!r}'.format(
         requested_model))
@@ -63,7 +66,7 @@ args.gamma_oracle = c.getfloat('gamma_oracle')
 args.gamma_memory = c.getfloat('gamma_memory')
 # Each trainer reads only its own objective's fields. A OneLevel config does
 # not need dummy option counts or level-two discounts to reach its real route.
-if args.model_type == 'A3CRules2378OracleTwoLevel':
+if getattr(getattr(model, args.model_type), 'is_oracle_two_level', False):
     args.num_options = c.getint('num_options')
     args.gamma2 = c.getfloat('gamma2')
     args.gamma_oracle2 = c.getfloat('gamma_oracle2')

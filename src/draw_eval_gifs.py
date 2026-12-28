@@ -195,6 +195,22 @@ def _plot_panel(ax, window, panel_cfg):
         else:
             ax.plot(flat)
 
+    active = panel_cfg.get('active_options')
+    if active is not None:
+        active = np.asarray(active).reshape(-1)
+        if (window.ndim != 2 or len(active) != len(window) or not np.isfinite(active).all()
+                or (active != np.floor(active)).any() or (active < 0).any()
+                or (active >= window.shape[1]).any()):
+            raise ValueError('Active options must align with panel columns')
+        for col in range(window.shape[1]):
+            selected = active == col
+            ax.scatter(x[selected], window[selected, col], color=f'C{col % 10}', s=18, zorder=3)
+        current = panel_cfg.get('current_index')
+        if current is not None and 0 <= current < len(window):
+            ax.scatter([current], [window[current, int(active[current])]],
+                       facecolors='none', edgecolors='black', s=70, linewidths=1.5,
+                       label='active option', zorder=4)
+
     overlay = panel_cfg.get('overlay')
     if overlay is not None:
         overlay_window = overlay['value']
@@ -268,9 +284,7 @@ def draw_frames_with_info(values, images, experiment_title, start_idx=0, stop_id
         # Prepare indices for window
         start = max(0, idx - WINDOWSIZE // 2)
         end = idx + WINDOWSIZE // 2
-        dotpos = (end - start) // 2
-        if idx - WINDOWSIZE // 2 < 0:
-            dotpos = idx
+        dotpos = idx - start
 
         # Plot values on axes
         for value_name in axs:
@@ -278,8 +292,12 @@ def draw_frames_with_info(values, images, experiment_title, start_idx=0, stop_id
             val_data = panel_cfg['value']
             window = val_data[start:end]
             plot_cfg = panel_cfg
+            if 'active_options' in panel_cfg:
+                plot_cfg = dict(plot_cfg)
+                plot_cfg['active_options'] = panel_cfg['active_options'][start:end]
+                plot_cfg['current_index'] = dotpos
             if 'overlay' in panel_cfg:
-                plot_cfg = dict(panel_cfg)
+                plot_cfg = dict(plot_cfg)
                 overlay = dict(panel_cfg['overlay'])
                 overlay['value'] = overlay['value'][start:end]
                 plot_cfg['overlay'] = overlay
@@ -534,6 +552,8 @@ def load_eval_data(eval_folder, local_dir):
     # Mapping from file suffixes to data keys
     # Longer / more-specific suffixes first so e.g. beta_active matches before beta.
     suffix_to_key = [
+        ('Vs_intrinsic_options.npy', 'Vs_intrinsic_options'),
+        ('Vs_options.npy', 'Vs_options'),
         ('Frames_normalized_orig.npy', 'frames'),
         ('beta_logits.npy', 'beta_logits'),
         ('beta_active.npy', 'beta_active'),
@@ -887,6 +907,8 @@ def _critic_values_dict(data):
     Returns:
         Ordered plot dict for ``VS_short``.
     """
+    if 'Vs_options' in data or 'Vs_intrinsic_options' in data:
+        return _option_critic_values_dict(data)
     values_dict = {}
     intrinsic_panel = _critic_pair_panel(
         data.get('Vs_intrinsic'), data.get('Vs_intrinsic2'), ('V_int1', 'V_int2'),
@@ -902,6 +924,48 @@ def _critic_values_dict(data):
     if option_panel is not None:
         values_dict['option'] = option_panel
     return values_dict
+
+
+def _option_critic_values_dict(data):
+    """Plot recorded L1 option heads, scalar L2 and the actual option policy."""
+    external = np.asarray(data['Vs_options'])
+    intrinsic = np.asarray(data['Vs_intrinsic_options'])
+    logits = np.asarray(data['Q_ext'])
+    options = _as_col(data['option'])
+    if (external.ndim != 2 or intrinsic.shape != external.shape
+            or logits.shape != external.shape or options.shape != (len(external), 1)
+            or not len(external) or external.shape[1] < 1):
+        raise ValueError('L1 option values, logits and actual options must align')
+    if not all(np.isfinite(value).all() for value in (external, intrinsic, logits, options)):
+        raise ValueError('Option critic data must be finite')
+    if ((options != np.floor(options)).any() or (options < 0).any()
+            or (options >= external.shape[1]).any()):
+        raise ValueError('Invalid actual option index')
+    for key, all_values in (('Vs', external), ('Vs_intrinsic', intrinsic)):
+        selected = np.take_along_axis(all_values, options.astype(int), axis=1)
+        if _as_col(data[key]).shape != selected.shape or not np.allclose(_as_col(data[key]), selected):
+            raise ValueError('Selected critic differs from recorded option head')
+    if 'frames' in data and len(data['frames']) != len(external):
+        raise ValueError('Game frames and option critics must align')
+    l2 = _critic_pair_panel(data['Vs_intrinsic2'], data['Vs2'], ('V_int2', 'V2'))
+    if l2['value'].shape != (len(external), 2) or not np.isfinite(l2['value']).all():
+        raise ValueError('Expected aligned finite scalar L2 critics')
+    l2['plot_columns'] = True
+    shifted = logits - logits.max(axis=1, keepdims=True)
+    probabilities = np.exp(shifted)
+    probabilities /= probabilities.sum(axis=1, keepdims=True)
+    panels = {}
+    for name, values, label in (('intrinsic L1', intrinsic, 'V_int1'),
+                                 ('external L1', external, 'V1')):
+        panels[name] = {'value': values, 'plot_columns': True, 'active_options': options,
+                        'legend': [f'{label}(option {i})' for i in range(values.shape[1])]}
+    panels['L2 critics'] = l2
+    panels['option probabilities'] = {
+        'value': probabilities, 'plot_columns': True, 'active_options': options,
+        'legend': [f'P(option {i})' for i in range(external.shape[1])], 'ylim': (-.05, 1.05),
+    }
+    panels['option'] = _option_panel(data)
+    return panels
 
 
 def create_values_gif(data, eval_folder, output_dir, fps=3, start_idx=0, stop_idx=300, window_size=34):

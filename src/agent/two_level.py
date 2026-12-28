@@ -72,6 +72,9 @@ class TwoLevelAgent(BaseAgent):
         self.log_probs2.append(log_prob.gather(1, option))
         self.values2.append(output['value2'])
         self.actions2.append(option)
+        if 'option_value2' in output:
+            for key in ('value2', 'value_intrinsic2'):
+                self.option_values[key].append(output['option_' + key].gather(1, option))
         return action
 
     def _record_transition(self, output, current_state):
@@ -114,4 +117,5 @@ class TwoLevelAgent(BaseAgent):
         self.option_end_values = []
         self.option_end_intrinsic = []
         self.option_end_oracle = []
+        self.option_values = {key: [] for key in ('value2', 'value_intrinsic2')}
         return self
