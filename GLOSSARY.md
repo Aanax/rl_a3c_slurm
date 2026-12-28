@@ -57,14 +57,15 @@
 [one_level.py](src/models/one_level.py). Общие encoder/decoder и формула памяти
 находятся в [common.py](src/models/common.py).
 
-**Активный CLI** `main.py` и `eval.py` поддерживает TwoLevel и
-`A3CRules2378OracleNoSplitSharedFutureDiffIntrinsicCritic` на CPU.
+**Активный CLI** `main.py` и `eval.py` поддерживает TwoLevel,
+`A3CRules2378OracleNoSplitSharedFutureDiffIntrinsicCritic` и прямой A3C
+`A3CRules2378NoOracleNoSplitSharedDiff` на CPU.
 Отсутствующий `model_type`, каноническое имя и исторический входной токен
 `A3CRules2378OracleTwoLevelMemory` выбирают канонический TwoLevel. Другие явно
-указанные модели, кроме названного FutureShared OneLevel, отклоняются;
-старый токен не означает старую реализацию.
+указанные модели вне поддерживаемых вариантов отклоняются.
+Старый токен не означает старую реализацию.
 `gpu_ids` должен отсутствовать, быть пустым или содержать CPU-значение `-1`.
-Для FutureShared OneLevel вход выбирает [OneLevelTrainer](src/trainer/one_level.py)
+Для поддерживаемых OneLevel вход выбирает [OneLevelTrainer](src/trainer/one_level.py)
 и OneLevelAgent; конфигу не нужны фиктивные поля второго уровня. Остальные
 публичные OneLevel-варианты доступны программно с полным набором аргументов.
 

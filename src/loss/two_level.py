@@ -157,9 +157,10 @@ def compute_losses(args, player, R_intrinsic2, oracle_bootstrap, oracle2_bootstr
     return for each option. Every already-active option discounts at each
     environment step, but only the executing option receives that reward.
     The first backward visit uses the batch tail or its option-ending plug.
-    Level-two external return instead traverses the whole batch:
-    R2 = gamma2 * R2 + (1 - gamma) * R1. Its reward uses the full R1 return,
-    not the sampled environment reward or a detached level-one prediction.
+    Level-two external return traverses the whole batch using
+    R2 = gamma2 * R2 + (1 - gamma) * V1.detach(). V1 is the external
+    prediction for the option played at this step. The detached target
+    prevents level-two regression from backpropagating into that prediction.
 
     Oracle one accumulates s1[next] - s1[current] with gamma_oracle until an
     option/episode boundary. A switch uses the old-option oracle plug; a
@@ -173,7 +174,9 @@ def compute_losses(args, player, R_intrinsic2, oracle_bootstrap, oracle2_bootstr
     return advantage; level-two actor uses its own detached intrinsic
     advantage. Both include entropy bonuses. External advantages weight
     oracle losses: oracle one uses detached A1 + A2, oracle two detached A2.
-    Each critic receives a per-step 0.5 * advantage^2 loss.
+    Each critic receives a per-step 0.5 * prediction-error^2 loss. The
+    NonCompositeCritics variant regresses the selected option's level-two Q while
+    keeping policy-weighted scalar values for actor/oracle advantages.
 
     Returns:
         (total, policy1, external_value1_plus_2, intrinsic_value1_plus_2,
@@ -191,6 +194,11 @@ def compute_losses(args, player, R_intrinsic2, oracle_bootstrap, oracle2_bootstr
     policy_loss2 = 0
     value_loss2 = 0
     cosine_const_values = []
+    option_values = getattr(player, 'option_values', {})
+
+    def critic_prediction(key, values, index):
+        selected = option_values.get(key)
+        return selected[index] if selected else values[index]
 
     if len(player.rewards) > 0:
         if len(player.s1_states) != len(player.rewards) + 1:
@@ -236,12 +244,15 @@ def compute_losses(args, player, R_intrinsic2, oracle_bootstrap, oracle2_bootstr
         delta_t = advantage.detach()
 
         # --- Level 2 external critic ------------------------------------
-        # Its reward is the full level-one return scaled by (1 - gamma),
+        # Its reward is the detached selected level-one value scaled by (1 - gamma),
         # integrated across the whole batch rather than cut at option switches.
-        R2 = args.gamma2 * R2 + (1.0 - args.gamma) * R1
+        playing_value = player.values[i].detach()
+        R2 = args.gamma2 * R2 + (1.0 - args.gamma) * playing_value
+        # R2 = args.gamma2 * R2 + (1.0 - args.gamma) * R1
         advantage2 = R2 - player.values2[i]
         delta2 = advantage2.detach()
-        value_loss2 = value_loss2 + 0.5 * advantage2.pow(2)
+        critic_error2 = R2 - critic_prediction('value2', player.values2, i)
+        value_loss2 = value_loss2 + 0.5 * critic_error2.pow(2)
 
         # --- Oracle 1 ---------------------------------------------------
         # Target: discounted s1 changes until the current option ends. A switch
@@ -329,7 +340,9 @@ def compute_losses(args, player, R_intrinsic2, oracle_bootstrap, oracle2_bootstr
         )
         advantage_intrinsic2 = R_intrinsic2 - player.values_intrinsic2[i]
         value_intrinsic2_loss = (
-            value_intrinsic2_loss + 0.5 * advantage_intrinsic2.pow(2)
+            value_intrinsic2_loss + 0.5 * (
+                R_intrinsic2 - critic_prediction('value_intrinsic2', player.values_intrinsic2, i)
+            ).pow(2)
         )
 
         # --- Actors -----------------------------------------------------

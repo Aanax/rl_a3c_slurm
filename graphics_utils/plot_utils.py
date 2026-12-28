@@ -5,6 +5,31 @@ import numpy as np
 import datetime
 import os
 import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+def _decorate_plot(ax, comment, horizontal_grid):
+    if horizontal_grid:
+        ax.set_axisbelow(True)
+        ax.xaxis.grid(False, which="both")
+        ax.yaxis.grid(False, which="minor")
+        ax.yaxis.grid(True, which="major", color="#DCE2E8", linewidth=0.8)
+    if comment is not None:
+        fig = ax.figure
+        footer = next((text for text in fig.texts
+                       if text.get_gid() == "plot-utils-comment"), None)
+        if footer is None:
+            footer = fig.text(0, 0, comment, ha="left", va="bottom",
+                              fontsize=11, color="#475569", gid="plot-utils-comment")
+        else:
+            footer.set_text(comment)
+        fig.canvas.draw()
+        padding = 8 * fig.dpi / 72
+        height = fig.bbox.height
+        bottom = (footer.get_window_extent().height + 2 * padding) / height
+        fig.tight_layout(rect=(0, bottom, 1, 1))
+        footer.set_position((fig.subplotpars.left, padding / height))
 
 def get_log_df(logname):
     """
@@ -139,19 +164,20 @@ def get_mean_stats_df(logs_folder):
         
 #     return new_x,new_y, dfs, list_frames
 
-def draw_mean_and_runs(mean, runs, n_tests = 500, col = "red", alpha=0.25, ax = None, label="unknown"):
-    #plt.figure(figsize=(20,20))
-    n_frames = n_tests
+def draw_mean_and_runs(mean, runs, n_tests = 500, col = "red", alpha=0.25, ax = None, label="unknown", comment=None, horizontal_grid=False):
     if ax is None:
-        ax = mean[:n_frames].plot(x="frames_total", y="reward_mean_10", figsize=(20,10), lw=4,legend=False,color=col, fontsize=20, label=label)
-    else:
-        mean[:n_frames].plot(x="frames_total", y="reward_mean_10", ax=ax, figsize=(20,10), lw=4,legend=False,color=col, fontsize=20, label=label)
+        _, ax = plt.subplots(figsize=(20, 10))
+    selected = mean[:n_tests]
+    ax.plot(selected["frames_total"], selected["reward_mean_10"],
+            lw=4, color=col, label=label)
     for run in runs:
-        run[:n_frames].plot(x="frames_total", y="reward_mean_10", ax=ax, lw=4, legend=False, alpha=alpha,color=col, fontsize=20, label='_nolegend_')
-
-    #plt.legend(labels = ["base","star","starTA","Starv1"],loc="lower_right", prop={'size': 26})
-    plt.xlabel('frames_total', fontsize=22)
-    plt.ylabel('mean_reward_10', fontsize=22)
+        selected = run[:n_tests]
+        ax.plot(selected["frames_total"], selected["reward_mean_10"],
+                lw=4, alpha=alpha, color=col, label='_nolegend_')
+    ax.tick_params(axis="both", which="both", labelsize=20)
+    ax.set_xlabel('frames_total', fontsize=22)
+    ax.set_ylabel('mean_reward_10', fontsize=22)
+    _decorate_plot(ax, comment, horizontal_grid)
     return ax
 
 
@@ -167,6 +193,17 @@ def remove_short_logs(logs_folder, min_len=50):
                 os.remove(logs_folder+logname)
 
 from scipy.interpolate import interp1d
+
+
+def _interpolated_stats(dfs, target_value, num_points, default_r, start, stop):
+    interp_funcs = [interp1d(df["frames_total"], df[target_value].fillna(default_r),
+                             fill_value="extrapolate") for df in dfs]
+    new_x = np.linspace(start, stop, num_points)
+    new_y = [np.mean([function(x) for function in interp_funcs]) for x in new_x]
+    runs = [[function(x) for x in new_x] for function in interp_funcs]
+    return new_x, new_y, runs, interp_funcs
+
+
 def get_mean_interpolated_stats_df(logs_folder, target_value = "reward_mean_10", num_points=500, default_r=-21, verbose=2,
                                   min_frames_in_log_to_use_it=900000):
     """
@@ -227,7 +264,6 @@ def get_mean_interpolated_stats_df(logs_folder, target_value = "reward_mean_10",
                     max_num_frames = last_num_frames
                 if first_num_frames<min_num_frames:
                     min_num_frames = first_num_frames
-                interp_funcs.append(interp1d(list_frames, list(log_df[target_value].fillna(default_r)),fill_value="extrapolate"))
     #print(interp_funcs[0]._check_bounds(0))
     
 #     #get original stds ### THEY DONT MATCH BY X! ASYNC. DIFFERENT TIMES
@@ -240,19 +276,87 @@ def get_mean_interpolated_stats_df(logs_folder, target_value = "reward_mean_10",
     
     if verbose>0:
         print("X from ", min_num_frames," to ", max_num_frames)
-    new_x = np.linspace(min_num_frames, max_num_frames, num_points)
-    new_y = []
-    for x in new_x:
-        new_y.append(np.mean([f(x) for f in interp_funcs]))
-        
-    runs = []
-    for f in interp_funcs:
-        runs.append([f(x) for x in new_x])
-    
-    return new_x, new_y, runs, interp_funcs
+    return _interpolated_stats(dfs, target_value, num_points, default_r,
+                               min_num_frames, max_num_frames)
 
 
-def draw_mean_with_std(mean, runs, new_x, n_tests = 500, col = "red", alpha=0.25, ax = None, label="unknown", rus=False, linestyle='solid'):
+def get_available_interpolated_stats_df(logs_folder):
+    """Load ready Pong logs, retaining the dated-series interpolation grid."""
+    ready_logs, first_frames, last_frames = [], [], []
+    for log_path in sorted(Path(logs_folder).glob('PongNoFrameskip-v4_log_*')):
+        if not log_path.is_file():
+            continue
+        with log_path.open() as log_file:
+            if sum('Time' in line for line in log_file) < 2:
+                continue
+        log_df = get_log_df(str(log_path))
+        frames = log_df['frames_total'].to_numpy()
+        if len(frames) < 2 or not np.isfinite(frames).all() or frames[-1] <= frames[0]:
+            continue
+        ready_logs.append(log_path)
+        first_frames.append(frames[0])
+        last_frames.append(frames[-1])
+    if not ready_logs:
+        print(f'{logs_folder}: нет готовых reward-логов (0/10).')
+        return None
+    with TemporaryDirectory(prefix='a3c_plot_') as ready_folder:
+        for log_path in ready_logs:
+            Path(ready_folder, log_path.name).symlink_to(log_path.resolve())
+        new_x, new_y, runs, _ = get_mean_interpolated_stats_df(
+            ready_folder + '/', verbose=1, min_frames_in_log_to_use_it=0, default_r=np.nan,
+        )
+    observed = (new_x >= max(first_frames)) & (new_x <= min(last_frames))
+    if np.count_nonzero(observed) < 2:
+        print(f'{logs_folder}: пока нет общего диапазона для {len(ready_logs)}/10 логов.')
+        return None
+    print(f'{logs_folder}: включено {len(ready_logs)}/10 логов.')
+    return new_x[observed], np.asarray(new_y)[observed], np.asarray(runs)[:, observed]
+
+
+class NoCommonFrameRangeError(ValueError):
+    """Ready runs have no common observed interval for comparison."""
+
+
+def get_observed_interpolated_stats_df(log_paths, num_points=700, ready_only=False):
+    """Interpolate explicit Pong logs on their shared complete-window support.
+
+    Keep the last ten-test mean at duplicate frame counts. Missing windows
+    are excluded, and interpolation remains within every run's observations.
+    ready_only skips absent/short logs and returns None if none are ready.
+    """
+    paths = [Path(path) for path in log_paths]
+    if not paths or len({path.resolve() for path in paths}) != len(paths):
+        raise ValueError('Expected distinct input logs')
+    if num_points < 2:
+        raise ValueError('num_points must be at least two')
+    dfs = []
+    for path in paths:
+        if ready_only and not path.is_file():
+            continue
+        df = get_log_df(str(path))
+        frames = df['frames_total'].to_numpy()
+        rewards = df['episode_reward'].to_numpy()
+        if (not np.isfinite(frames).all() or (frames < 0).any()
+                or (np.diff(frames) < 0).any()):
+            raise ValueError(f'{path}: invalid or decreasing frame counts')
+        if not np.isfinite(rewards).all() or ((rewards < -21) | (rewards > 21)).any():
+            raise ValueError(f'{path}: invalid Pong rewards')
+        df = df.dropna(subset=['reward_mean_10']).drop_duplicates('frames_total', keep='last')
+        if len(df) < 2:
+            if ready_only:
+                continue
+            raise ValueError(f'{path}: need two distinct complete-window frame counts')
+        dfs.append(df)
+    if not dfs:
+        return None
+    start = max(df['frames_total'].iloc[0] for df in dfs)
+    stop = min(df['frames_total'].iloc[-1] for df in dfs)
+    if stop <= start:
+        raise NoCommonFrameRangeError('Runs have no shared complete-window interval')
+    return _interpolated_stats(dfs, 'reward_mean_10', num_points, np.nan, start, stop)
+
+
+def draw_mean_with_std(mean, runs, new_x, n_tests = 500, col = "red", alpha=0.25, ax = None, label="unknown", rus=False, linestyle='solid', comment=None, horizontal_grid=False):
     """
     draw mean with std zone
     """
@@ -282,11 +386,12 @@ def draw_mean_with_std(mean, runs, new_x, n_tests = 500, col = "red", alpha=0.25
         plt.ylabel('mean_reward_10', fontsize=24)
         
     
+    _decorate_plot(ax, comment, horizontal_grid)
     return ax
 
 
 
-def draw_meanIntep_and_runs(mean, runs, new_x, n_tests = 500, col = "red", alpha=0.25, ax = None, label="unknown", linestyle='solid'):
+def draw_meanIntep_and_runs(mean, runs, new_x, n_tests = 500, col = "red", alpha=0.25, ax = None, label="unknown", linestyle='solid', comment=None, horizontal_grid=False):
     """
     Main draw function.
     create new axis if not already
@@ -312,13 +417,15 @@ def draw_meanIntep_and_runs(mean, runs, new_x, n_tests = 500, col = "red", alpha
     #plt.legend(labels = ["base","star","starTA","Starv1"],loc="lower_right", prop={'size': 26})
     plt.xlabel('frames_total', fontsize=22)
     plt.ylabel('mean_reward_10', fontsize=22)
+    _decorate_plot(ax, comment, horizontal_grid)
     return ax
 
 def draw_meanIntep_with_colored_runs(mean, runs, new_x, n_tests=None, 
                                      colormap='rainbow', alpha=0.7, 
                                      ax=None, label="mean", linestyle='solid',
                                      linewidth_mean=3, linewidth_runs=2,
-                                     randomize_colors=False, seed=None):
+                                     randomize_colors=False, seed=None, comment=None,
+                                     horizontal_grid=False):
     """
     Draw interpolated mean and individual runs with unique colors.
     
@@ -422,6 +529,7 @@ def draw_meanIntep_with_colored_runs(mean, runs, new_x, n_tests=None,
     ax.set_xlabel('frames_total', fontsize=14)
     ax.set_ylabel('mean_reward_10', fontsize=14)
     ax.grid(True, alpha=0.3)
+    _decorate_plot(ax, comment, horizontal_grid)
     
     return ax
 
@@ -442,7 +550,7 @@ def load_monitor_losses(losses_dir):
     return losses_by_rank
 
 
-def plot_monitor_losses(losses_dir, aggregate="mean", figsize=(15, 30), n_cols=1, scale=None, skip_losses=None):
+def plot_monitor_losses(losses_dir, aggregate="mean", figsize=(15, 30), n_cols=1, scale=None, skip_losses=None, comment=None, horizontal_grid=False):
     """
     Plot monitor losses saved by train.py when args.monitor_losses=True.
     Expected files: losses_rank*.csv with columns:
@@ -515,6 +623,9 @@ def plot_monitor_losses(losses_dir, aggregate="mean", figsize=(15, 30), n_cols=1
     axes[-1].set_xlabel("batch_num")
     axes[-2].set_xlabel("batch_num")
     fig.tight_layout()
+    for ax in axes[:len(loss_cols)]:
+        _decorate_plot(ax, None, horizontal_grid)
+    _decorate_plot(axes[0], comment, False)
     return fig, axes
 
 
@@ -541,6 +652,8 @@ def plot_monitor_cosines(
     scale=None,
     last_batch_only=False,
     ranks_to_plot=None,
+    comment=None,
+    horizontal_grid=False,
 ):
     """
     Plot cosine_const logs saved by train.py when monitor_cosine_const=True.
@@ -617,4 +730,5 @@ def plot_monitor_cosines(
     ax.set_xlabel("step_in_plot" if last_batch_only else "global_step")
     ax.grid(alpha=0.3)
     fig.tight_layout()
+    _decorate_plot(ax, comment, horizontal_grid)
     return fig, ax

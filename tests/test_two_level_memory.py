@@ -4,7 +4,9 @@ Run from the repository root:
     python -m unittest discover tests
 """
 import csv
+import configparser
 import os
+import runpy
 import sys
 import tempfile
 import types
@@ -39,9 +41,12 @@ except ImportError:
     sys.modules["setproctitle"] = stub
 
 import model
+import models
+import eval as eval_module
 import train as train_module
 from trainer import base as trainer_base
-from loss.two_level import option_activation_returns
+from trainer.two_level import bootstrap_model
+from loss.two_level import compute_losses, option_activation_returns
 from player_util import Agent
 from shared_optim import SharedAdam
 
@@ -229,6 +234,387 @@ class ModelTest(unittest.TestCase):
             self.assertGreater(past.grad.abs().sum().item(), 0.0)
 
 
+class NonCompositeCriticsTest(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(0)
+        self.net = model.A3CRules2378OracleTwoLevelNonCompositeCritics(
+            1, SimpleNamespace(n=NUM_ACTIONS), make_args(num_options=3),
+        )
+
+    def test_training_and_eval_parse_non_composite_critic_config(self):
+        for model_type in (type(self.net).__name__, 'A3CRules2378OracleTwoLevelNonCompositeCriticsL1'):
+            with self.subTest(model_type=model_type):
+                self._check_training_and_eval_config(model_type)
+
+    def _check_training_and_eval_config(self, model_type):
+        root = Path(__file__).resolve().parents[1]
+        config = configparser.ConfigParser()
+        config.read(root / 'configs/run_config_oracle_two_level_memdiff_both_previous_level_gamma_20261206.ini')
+        config['DEFAULT']['model_type'] = model_type
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / 'non_composite_critics.ini'
+            with config_path.open('w') as stream:
+                config.write(stream)
+            with patch.object(sys, 'argv', ['main.py', str(config_path)]):
+                training = runpy.run_path(str(root / 'src/main.py'))['args']
+            with patch.object(sys, 'argv', ['eval.py', '--config', str(config_path),
+                                            '--model-path', 'unused.dat']):
+                evaluation = eval_module.parse_args()
+        for args in (training, evaluation):
+            self.assertEqual(args.model_type, model_type)
+            self.assertEqual(args.num_options, config['DEFAULT'].getint('num_options'))
+            self.assertEqual(args.gamma_memory2, config['DEFAULT'].getfloat('gamma_memory2'))
+        self.assertEqual(training.gamma2, config['DEFAULT'].getfloat('gamma2'))
+
+    def test_batched_values_select_l1_option_and_average_l2(self):
+        for head in (self.net.critic_linear, self.net.critic_linear_intrinsic):
+            with torch.no_grad():
+                head.weight.zero_()
+                head.bias.copy_(torch.tensor([10., 20., 30.]))
+        output = self.net(torch.randn(3, 1, 80, 80), None, None,
+                          option_index=torch.tensor([[2], [0], [1]]))
+        for key in ('value', 'value_intrinsic'):
+            self.assertTrue(torch.equal(output[key], torch.tensor([[30.], [10.], [20.]])))
+        probs = torch.softmax(output['option_logits'], dim=1)
+        for key in ('value2', 'value_intrinsic2'):
+            self.assertEqual(output['option_' + key].shape, (3, 3))
+            self.assertEqual(output[key].shape, (3, 1))
+            expected = (output['option_' + key] * probs).sum(1, keepdim=True)
+            self.assertTrue(torch.allclose(output[key], expected))
+        (output['value'] + output['value2']).sum().backward()
+        self.assertIsNone(self.net.actor_linear.weight.grad)
+        self.assertIsNone(self.net.actor_linear2.weight.grad)
+
+    def test_only_selected_critic_heads_receive_gradients(self):
+        args = make_args(num_options=3, model_type=type(self.net).__name__)
+        player = Agent(self.net, FakeGame(), args, None)
+        output = self.net(frame(), None, None, option_index=1)
+        player._record_policy(output, frame(), {})
+        loss = output['value'].sum() + output['value_intrinsic'].sum()
+        loss = loss + sum(values[0].sum() for values in player.option_values.values())
+        loss.backward()
+        for name in ('critic_linear', 'critic_linear_intrinsic',
+                     'critic_linear2', 'critic_linear_intrinsic2'):
+            head = getattr(self.net, name)
+            expected = torch.zeros_like(head.bias)
+            expected[1] = 1.
+            self.assertTrue(torch.equal(head.bias.grad, expected))
+            other = [0, 2]
+            self.assertEqual(head.weight.grad[other].abs().sum().item(), 0.)
+            self.assertGreater(head.weight.grad[1].abs().sum().item(), 0.)
+        self.assertIsNone(self.net.actor_linear.weight.grad)
+        self.assertIsNone(self.net.actor_linear2.weight.grad)
+
+    def test_l1_heads_have_independent_feature_weights_without_option_inputs(self):
+        actor = torch.zeros(3, self.net._actor_branch_channels() * 16)
+        critic = torch.zeros(3, self.net._critic_branch_channels() * 16)
+        actor[:, 0] = 5.
+        critic[:, 0] = 3.
+        for head in (self.net.critic_linear, self.net.critic_linear_intrinsic):
+            with torch.no_grad():
+                head.weight.zero_()
+                head.weight[:, 0] = torch.tensor([1., 2., 4.])
+                head.bias.zero_()
+        external, intrinsic = self.net._level1_values(
+            actor, critic, None, torch.tensor([[2], [0], [1]]),
+        )
+        self.assertTrue(torch.equal(external, torch.tensor([[12.], [3.], [6.]])))
+        self.assertTrue(torch.equal(intrinsic, torch.tensor([[20.], [5.], [10.]])))
+
+    def test_marginal_value_averages_all_option_heads(self):
+        x = frame()
+        outputs = [self.net(x, None, None, option_index=i) for i in range(3)]
+        probs = torch.softmax(outputs[0]['option_logits'], dim=1)
+        expected = (torch.cat([out['value'] for out in outputs], dim=1) * probs).sum(1, keepdim=True)
+        self.net(x, None, None, option_index=0, marginal_external=True)
+        self.assertTrue(torch.allclose(self.net.marginal_external_value, expected))
+        self.assertFalse(self.net.marginal_external_value.requires_grad)
+
+    def test_critic_regression_uses_l1_values_and_selected_l2_q(self):
+        args = make_args(num_options=3, model_type=type(self.net).__name__)
+        env = FakeGame(life_length=1)
+        player = Agent(self.net, env, args, torch.from_numpy(env.reset()).float())
+        player.action_train()
+        reward = player.rewards[0]
+        selected = {'value2': (1. - args.gamma) * reward, 'value_intrinsic2': 0.}
+        for key, target in selected.items():
+            player.option_values[key] = [torch.tensor([[target]], requires_grad=True)]
+        player.values[0] = torch.tensor([[reward]], requires_grad=True)
+        player.values_intrinsic[0] = torch.tensor([[0.]], requires_grad=True)
+        for values in (player.values2, player.values_intrinsic2):
+            values[0] = torch.tensor([[100.]], requires_grad=True)
+        for values in (player.values, player.values2, player.values_intrinsic, player.values_intrinsic2):
+            values.append(torch.zeros(1, 1))
+        losses = compute_losses(args, player, torch.zeros(1, 1), None, None)
+        self.assertEqual(losses[2].item(), 0.)
+        self.assertEqual(losses[3].item(), 0.)
+
+    def test_option_end_and_batch_tail_use_finished_option_values(self):
+        args = make_args(num_options=3, model_type=type(self.net).__name__)
+        env = FakeGame()
+        player = Agent(None, env, args, None)
+        player.model = self.net
+        player.state = torch.from_numpy(env.reset()).float()
+        player.actions2 = [torch.tensor([[2]])]
+        player.option_end_values = [None]
+        player.option_end_intrinsic = [None]
+        player.option_end_oracle = [None]
+        for head in (self.net.critic_linear, self.net.critic_linear_intrinsic):
+            with torch.no_grad():
+                head.weight.zero_()
+                head.bias.copy_(torch.tensor([10., 20., 30.]))
+        with torch.no_grad():
+            self.net.actor_linear.weight.zero_()
+            self.net.actor_linear.bias.zero_()
+        player._remember_finished_option(player.state.unsqueeze(0), player.actions2[-1], {})
+        tail = bootstrap_model(player)
+        for value in (player.option_end_values[-1], player.option_end_intrinsic[-1],
+                      tail['value'], tail['value_intrinsic']):
+            self.assertEqual(value.item(), 30.)
+        self.assertEqual(player.memory_state, {})
+        self.assertEqual(self.net.s_values, [])
+
+
+class NonCompositeCriticsL1Test(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(0)
+        self.args = make_args(model_type='A3CRules2378OracleTwoLevelNonCompositeCriticsL1')
+        self.net = model.A3CRules2378OracleTwoLevelNonCompositeCriticsL1(
+            1, SimpleNamespace(n=NUM_ACTIONS), self.args,
+        )
+
+    def test_scalar_l2_shapes_and_critic_gradients(self):
+        x = frame()
+        output = self.net(x, None, None, option_index=1)
+        other = self.net(x, None, None, option_index=0)
+        self.assertEqual(output['option_logits'].shape, (1, 2))
+        for key in ('value', 'value_intrinsic', 'value2', 'value_intrinsic2'):
+            self.assertEqual(output[key].shape, (1, 1))
+        for key in ('value2', 'value_intrinsic2'):
+            self.assertNotIn('option_' + key, output)
+            self.assertTrue(torch.equal(output[key], other[key]))
+        sum(output[key] for key in ('value', 'value_intrinsic', 'value2', 'value_intrinsic2')).sum().backward()
+        for name in ('critic_linear', 'critic_linear_intrinsic'):
+            head = getattr(self.net, name)
+            self.assertTrue(torch.equal(head.bias.grad, torch.tensor([0., 1.])))
+            self.assertEqual(head.weight.grad[0].abs().sum().item(), 0.)
+            self.assertGreater(head.weight.grad[1].abs().sum().item(), 0.)
+        for name in ('critic_linear2', 'critic_linear_intrinsic2'):
+            head = getattr(self.net, name)
+            self.assertEqual(head.out_features, 1)
+            self.assertTrue(torch.equal(head.bias.grad, torch.ones(1)))
+            self.assertGreater(head.weight.grad.abs().sum().item(), 0.)
+        self.assertIsNone(self.net.actor_linear.weight.grad)
+        self.assertIsNone(self.net.actor_linear2.weight.grad)
+
+    def test_all_option_values_share_one_head_call_with_selected_values(self):
+        prior = self.net(frame(), None, None, option_index=0)['memory_state']
+        x = frame()
+        for option in (0, 1):
+            with patch.object(self.net.critic_linear, 'forward', wraps=self.net.critic_linear.forward) as external, \
+                    patch.object(self.net.critic_linear_intrinsic, 'forward', wraps=self.net.critic_linear_intrinsic.forward) as intrinsic:
+                output = self.net(x, None, None, memory_state=prior, option_index=option)
+            self.assertEqual(external.call_count, 1)
+            self.assertEqual(intrinsic.call_count, 1)
+            for key, vector in (('value', 'values_by_option'),
+                                 ('value_intrinsic', 'values_intrinsic_by_option')):
+                self.assertEqual(output[vector].shape, (1, 2))
+                self.assertTrue(torch.equal(output[key], output[vector][:, option:option + 1]))
+            self.assertEqual(output['memory_state']['memdiff_count'], prior['memdiff_count'] + 1)
+
+    def test_l1_gathers_independent_heads_and_marginal_value(self):
+        for head in (self.net.critic_linear, self.net.critic_linear_intrinsic):
+            with torch.no_grad():
+                head.weight.zero_()
+                head.bias.copy_(torch.tensor([10., 20.]))
+        output = self.net(torch.randn(2, 1, 80, 80), None, None,
+                          option_index=torch.tensor([[1], [0]]), marginal_external=True)
+        for key in ('value', 'value_intrinsic'):
+            self.assertTrue(torch.equal(output[key], torch.tensor([[20.], [10.]])))
+        expected = (torch.softmax(output['option_logits'], dim=1)
+                    * torch.tensor([[10., 20.]])).sum(1, keepdim=True)
+        self.assertTrue(torch.allclose(self.net.marginal_external_value, expected))
+
+    def test_scalar_l2_loss_fallback(self):
+        env = FakeGame(life_length=1)
+        player = Agent(self.net, env, self.args, torch.from_numpy(env.reset()).float())
+        player.action_train()
+        self.assertTrue(all(not values for values in player.option_values.values()))
+        reward = player.rewards[0]
+        # R1 and playing_value coincide, so both retained R2 formulas agree here.
+        targets = ((player.values, reward), (player.values_intrinsic, 0.),
+                   (player.values2, (1. - self.args.gamma) * reward),
+                   (player.values_intrinsic2, 0.))
+        for values, target in targets:
+            values[0] = torch.tensor([[target]], requires_grad=True)
+            values.append(torch.zeros(1, 1))
+        losses = compute_losses(self.args, player, torch.zeros(1, 1), None, None)
+        self.assertEqual(losses[2].item(), 0.)
+        self.assertEqual(losses[3].item(), 0.)
+
+    def test_l2_target_uses_detached_l1_value_instead_of_return(self):
+        env = FakeGame(life_length=1)
+        player = Agent(self.net, env, self.args, torch.from_numpy(env.reset()).float())
+        player.action_train()
+        player.rewards[0] = 1.
+        l1_value = torch.tensor([[8.]], requires_grad=True)
+        l2_value = torch.tensor([[.25]], requires_grad=True)
+        player.values[0] = l1_value
+        player.values2[0] = l2_value
+        self.assertTrue(all(not values for values in player.option_values.values()))
+        for values in (player.values, player.values2, player.values_intrinsic, player.values_intrinsic2):
+            values.append(torch.zeros(1, 1))
+        losses = compute_losses(self.args, player, torch.zeros(1, 1), None, None)
+        l1_loss = .5 * (1. - l1_value).pow(2)
+        l2_loss = losses[2] - l1_loss
+        expected_target = (1. - self.args.gamma) * 8.
+        self.assertAlmostEqual(l2_loss.item(), .5 * (expected_target - .25) ** 2)
+        old_return_target = (1. - self.args.gamma) * 1.
+        self.assertNotAlmostEqual(l2_loss.item(), .5 * (old_return_target - .25) ** 2)
+        l1_grad, l2_grad = torch.autograd.grad(l2_loss.sum(), (l1_value, l2_value))
+        self.assertTrue(torch.equal(l1_grad, torch.zeros_like(l1_value)))
+        self.assertAlmostEqual(l2_grad.item(), .25 - expected_target)
+
+    def test_existing_checkpoint_schemas_round_trip(self):
+        x = frame()
+        for cls, l2_width in ((model.A3CRules2378OracleTwoLevel, 1),
+                              (model.A3CRules2378OracleTwoLevelNonCompositeCritics, 2)):
+            with self.subTest(model=cls.__name__):
+                original = cls(1, SimpleNamespace(n=NUM_ACTIONS), self.args)
+                restored = cls(1, SimpleNamespace(n=NUM_ACTIONS), self.args)
+                restored.load_state_dict(original.state_dict(), strict=True)
+                self.assertEqual(restored.critic_linear2.out_features, l2_width)
+                a = original(x, None, None, option_index=1)
+                b = restored(x, None, None, option_index=1)
+                for key in ('value', 'value_intrinsic', 'value2', 'value_intrinsic2'):
+                    self.assertTrue(torch.equal(a[key], b[key]))
+                self.assertEqual('option_value2' in b, l2_width == 2)
+        with self.assertRaises(RuntimeError):
+            self.net.load_state_dict(original.state_dict(), strict=True)
+
+    def test_new_config_preserves_dec19_settings_except_environment_and_model(self):
+        root = Path(__file__).resolve().parents[1] / 'configs'
+        baseline, current = configparser.ConfigParser(), configparser.ConfigParser()
+        baseline.read(root / 'run_config_oracle_two_level_noncomposite_full_20261219.ini')
+        current.read(root / 'run_config_oracle_two_level_noncomposite_l1_20261222.ini')
+        before, after = dict(baseline['DEFAULT']), dict(current['DEFAULT'])
+        self.assertEqual(after.pop('model_type'), type(self.net).__name__)
+        self.assertEqual(after.pop('experiment_name'), 'oracle_two_level_noncomposite_l1_20261222')
+        self.assertEqual(after.pop('env'), 'PongDeterministic-v4')
+        before.pop('model_type')
+        before.pop('experiment_name')
+        self.assertEqual(before.pop('env'), 'PongNoFrameskip-v4')
+        self.assertEqual(before, after)
+        self.assertEqual(current['DEFAULT'].getint('skip_rate'), 4)
+        before_slurm, after_slurm = dict(baseline['slurm']), dict(current['slurm'])
+        for key in baseline.defaults():
+            before_slurm.pop(key)
+        for key in current.defaults():
+            after_slurm.pop(key)
+        self.assertEqual(before_slurm, after_slurm)
+        config_path = root / 'run_config_oracle_two_level_noncomposite_l1_20261222.ini'
+        with patch.object(sys, 'argv', ['main.py', str(config_path)]):
+            training = runpy.run_path(str(root.parent / 'src/main.py'))['args']
+        with patch.object(sys, 'argv', ['eval.py', '--config', str(config_path),
+                                        '--model-path', 'unused.dat']):
+            evaluation = eval_module.parse_args()
+        for args in (training, evaluation):
+            self.assertEqual(args.env, 'PongDeterministic-v4')
+            self.assertEqual(args.skip_rate, 4)
+            self.assertEqual(args.num_options, 2)
+            self.assertEqual(args.model_type, type(self.net).__name__)
+
+
+class DirectOneLevelTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(__file__).resolve().parents[1]
+        self.config = root / 'configs/run_config_one_level_pong_deterministic_20261222.ini'
+        with patch.object(sys, 'argv', ['main.py', str(self.config)]):
+            self.args = runpy.run_path(str(root / 'src/main.py'))['args']
+        torch.manual_seed(self.args.seed)
+        self.net = model.A3CRules2378NoOracleNoSplitSharedDiff(
+            1, SimpleNamespace(n=NUM_ACTIONS), self.args,
+        )
+
+    def test_cli_config_and_direct_heads(self):
+        with patch.object(sys, 'argv', ['eval.py', '--config', str(self.config),
+                                        '--model-path', 'unused.dat']):
+            evaluation = eval_module.parse_args()
+        for args in (self.args, evaluation):
+            self.assertEqual(args.model_type, 'A3CRules2378NoOracleNoSplitSharedDiff')
+            self.assertEqual(args.env, 'PongDeterministic-v4')
+            self.assertEqual(args.skip_rate, 4)
+            self.assertFalse(hasattr(args, 'num_options'))
+        self.assertEqual(self.args.gamma, .875)
+        self.assertEqual(self.args.gamma_memory, 0.)
+        self.assertEqual(self.args.w_restoration_loss, 0.)
+        self.assertEqual(self.args.delta_t_mode, 'advantage')
+        self.assertEqual(self.args.workers, 32)
+        self.assertEqual(self.args.total_steps_stop, 15000000)
+        output = self.net(frame(), None, None)
+        self.assertEqual(output['action_logits'].shape, (1, NUM_ACTIONS))
+        self.assertEqual(output['value'].shape, (1, 1))
+        self.assertIsNone(output['value_intrinsic'])
+        self.assertIsNone(output['oracle1_prediction'])
+        self.assertIsNone(self.net.decoder)
+        self.assertNotIn('option_logits', output)
+
+    def test_evaluation_records_only_available_heads_and_targets(self):
+        args = SimpleNamespace(num_episodes=1, max_episode_length=4,
+                               render=False, render_freq=1, model_path='direct.dat',
+                               on_cluster=False)
+        for cls, features, intrinsic, two_level in (
+                (models.A3CRules2378NoOracleNoSplitSharedDiff, False, False, False),
+                (models.A3CRules2378OracleNoSplitSharedFutureDiffIntrinsicCritic, True, True, False),
+                (models.A3CRules2378OracleTwoLevel, True, True, True),
+                (models.A3CRules2378OracleTwoLevelNonCompositeCriticsL1, True, True, True)):
+            with self.subTest(model=cls.__name__):
+                construction_args = SimpleNamespace(**vars(self.args))
+                construction_args.num_options = 2
+                net = cls(1, SimpleNamespace(n=NUM_ACTIONS), construction_args)
+                net.eval()
+                episodes = eval_module.run_evaluation(net, FakeGame(life_length=3), args)
+                record = episodes[0]
+                self.assertEqual(record['Vs'].shape, (3, 1))
+                self.assertEqual(record['Q11s'].shape, (3, NUM_ACTIONS))
+                self.assertEqual('ss' in record, features)
+                self.assertEqual('Vs_intrinsic' in record, intrinsic)
+                self.assertEqual('oos' in record, two_level)
+                all_options = cls is models.A3CRules2378OracleTwoLevelNonCompositeCriticsL1
+                self.assertEqual('Vs_options' in record, all_options)
+                if all_options:
+                    for selected, vector in (('Vs', 'Vs_options'), ('Vs_intrinsic', 'Vs_intrinsic_options')):
+                        self.assertEqual(record[vector].shape, (3, 2))
+                        self.assertTrue(np.array_equal(record[selected],
+                            np.take_along_axis(record[vector], record['oos'], axis=1)))
+                with tempfile.TemporaryDirectory() as folder:
+                    args.output_dir = folder
+                    eval_module.save_eval_results(episodes, args)
+                    names = {path.name for path in Path(folder).glob('*.npy')}
+                    self.assertEqual('direct_Vs_intrinsic.npy' in names, intrinsic)
+                    self.assertEqual('direct_ss.npy' in names, features)
+                    self.assertEqual('direct_oos.npy' in names, two_level)
+
+    def test_direct_a3c_training_updates_actor_and_external_critic(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.args.log_dir = folder + '/'
+            self.args.total_steps_stop = 60
+            self.args.num_steps = 8
+            self.args.monitor_s = False
+            before = {name: parameter.detach().clone()
+                      for name, parameter in self.net.named_parameters()}
+            optimizer = SharedAdam(self.net.parameters(), lr=self.args.lr)
+            frames_total = SimpleNamespace(value=0)
+            with patch.object(trainer_base, 'atari_env', side_effect=lambda *inputs: FakeGame(life_length=20)):
+                train_module.train(0, self.args, self.net, optimizer, {}, frames_total)
+            self.assertGreater(frames_total.value, 60)
+            for name in ('actor_linear.weight', 'critic_linear.weight'):
+                parameter = dict(self.net.named_parameters())[name]
+                self.assertFalse(torch.equal(parameter, before[name]))
+                self.assertTrue(torch.isfinite(parameter.grad).all().item())
+            self.assertFalse(any('intrinsic' in name for name in before))
+
+
 class OptionReturnsTest(unittest.TestCase):
     def test_hand_example(self):
         # Steps (forward in time): option 0, 0, 1. Rewards 1, 0, 2. gamma 0.5.
@@ -297,11 +683,21 @@ class AgentTest(unittest.TestCase):
 
 class TrainLoopTest(unittest.TestCase):
     def test_a_few_batches(self):
+        self._check_a_few_batches('A3CRules2378OracleTwoLevel')
+
+    def test_non_composite_critics_a_few_batches(self):
+        self._check_a_few_batches('A3CRules2378OracleTwoLevelNonCompositeCritics')
+
+    def test_non_composite_l1_critics_a_few_batches(self):
+        self._check_a_few_batches('A3CRules2378OracleTwoLevelNonCompositeCriticsL1')
+
+    def _check_a_few_batches(self, model_type):
         torch.manual_seed(0)
         with tempfile.TemporaryDirectory() as tmp:
-            args = make_args(log_dir=tmp + "/", num_steps=8, total_steps_stop=60)
+            args = make_args(log_dir=tmp + "/", num_steps=8, total_steps_stop=60,
+                             model_type=model_type)
             env = FakeGame(life_length=20)
-            shared_model = model.A3CRules2378OracleTwoLevel(1, env.action_space, args)
+            shared_model = getattr(model, model_type)(1, env.action_space, args)
             before = {name: parameter.detach().clone()
                       for name, parameter in shared_model.named_parameters()}
             optimizer = SharedAdam(shared_model.parameters(), lr=args.lr)

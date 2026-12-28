@@ -26,8 +26,9 @@ Output files (.npy, N = number of steps):
     Vs_intrinsic, Vs_intrinsic2
                             intrinsic critics, level 1/2 (N, 1)
 
-OneLevel saves the common arrays only: Q22s, oos, Vs2 and Vs_intrinsic2 are
-absent because that model has no second-level heads.
+OneLevel saves its available common arrays only. Q22s, oos, Vs2 and
+Vs_intrinsic2 are absent. Direct A3C also omits ss and Vs_intrinsic because
+it has no shared-state output or intrinsic head.
 """
 
 from __future__ import print_function, division
@@ -73,6 +74,9 @@ def parse_args():
         requested_model = 'A3CRules2378OracleTwoLevel'
     if requested_model not in (
             'A3CRules2378OracleTwoLevel',
+            'A3CRules2378OracleTwoLevelNonCompositeCritics',
+            'A3CRules2378OracleTwoLevelNonCompositeCriticsL1',
+            'A3CRules2378NoOracleNoSplitSharedDiff',
             'A3CRules2378OracleNoSplitSharedFutureDiffIntrinsicCritic'):
         raise ValueError('Unsupported model_type for this entry: {!r}'.format(
             requested_model))
@@ -90,7 +94,7 @@ def parse_args():
     args.env_config = c.get('env_config')
     args.experiment_name = c.get('experiment_name')
     args.gamma_memory = c.getfloat('gamma_memory')
-    if args.model_type == 'A3CRules2378OracleTwoLevel':
+    if getattr(getattr(model_module, args.model_type), 'is_oracle_two_level', False):
         args.num_options = c.getint('num_options')
         args.gamma_memory2 = c.getfloat('gamma_memory2', fallback=args.gamma_memory)
     args.actor_input_mode = c.get('actor_input_mode', fallback='concat_memdiff')
@@ -150,8 +154,8 @@ def run_evaluation(net, env, args):
         hx = cx = None
 
         record = {
-            'Frames_normalized_orig': [], 'ss': [], 'Q11s': [],
-            'aas': [], 'rewards': [], 'Vs': [], 'Vs_intrinsic': [],
+            'Frames_normalized_orig': [], 'Q11s': [],
+            'aas': [], 'rewards': [], 'Vs': [],
         }
         if is_two_level:
             record.update(Q22s=[], oos=[], Vs2=[], Vs_intrinsic2=[])
@@ -171,12 +175,18 @@ def run_evaluation(net, env, args):
             action = out['action_logits'].argmax(dim=1).item()
 
             record['Frames_normalized_orig'].append(obs.copy())
-            features = out['s1'] if is_two_level else out['shared_state']
-            record['ss'].append(features.numpy())
+            features = out['s1'] if is_two_level else out.get('shared_state')
+            if features is not None:
+                record.setdefault('ss', []).append(features.numpy())
             record['Q11s'].append(out['action_logits'].numpy()[0])
             record['aas'].append([action])
             record['Vs'].append(out['value'].numpy()[0])
-            record['Vs_intrinsic'].append(out['value_intrinsic'].numpy()[0])
+            if out['value_intrinsic'] is not None:
+                record.setdefault('Vs_intrinsic', []).append(out['value_intrinsic'].numpy()[0])
+            for output_key, saved_key in (('values_by_option', 'Vs_options'),
+                                           ('values_intrinsic_by_option', 'Vs_intrinsic_options')):
+                if output_key in out:
+                    record.setdefault(saved_key, []).append(out[output_key].numpy()[0])
             # Single-level evaluation emits only real heads, without invented
             # option IDs or zero-filled second-level values in saved arrays.
             if is_two_level:
